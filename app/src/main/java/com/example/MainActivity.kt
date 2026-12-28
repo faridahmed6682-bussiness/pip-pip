@@ -32,6 +32,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.InternalUrls
 import com.example.ui.BrowserUiState
 import com.example.ui.BrowserViewModel
+import com.example.ui.components.AgentPanelOverlay
 import com.example.ui.components.BrowserToolbar
 import com.example.ui.components.FindInPageBar
 import com.example.ui.components.ShieldPopupDialog
@@ -103,9 +104,9 @@ private fun MunsiBrowserApp(
         }
     }
 
-    // Intercept system back cleanly across overlays, extension details, WebView history, and internal pages
     BackHandler(
-        enabled = state.showTabSwitcher ||
+        enabled = state.showAgentPanel ||
+            state.showTabSwitcher ||
             state.showShieldPopup ||
             state.showMenu ||
             state.showFindBar ||
@@ -117,6 +118,7 @@ private fun MunsiBrowserApp(
             state.showShieldPopup -> viewModel.setShowShieldPopup(false)
             state.showMenu -> viewModel.setShowMenu(false)
             state.showFindBar -> viewModel.setShowFindBar(false)
+            state.showAgentPanel -> viewModel.setShowAgentPanel(false)
             state.showTabSwitcher -> viewModel.setShowTabSwitcher(false)
             state.selectedExtensionId != null -> viewModel.selectExtensionDetails(null)
             else -> viewModel.goBack()
@@ -152,13 +154,15 @@ private fun MunsiBrowserApp(
             } else {
                 val toolbarContent: @Composable () -> Unit = {
                     BrowserToolbar(
+                        tabs = state.tabs,
                         tab = activeTab,
-                        tabCount = state.tabs.size,
                         isBookmarked = state.isCurrentBookmarked,
                         blockerActive = state.isBlockerActiveInCurrentTab,
-                        pinExtensionsButton = state.settings.pinExtensionsButton,
+                        agentRunning = state.agentRunning,
                         showMenu = state.showMenu,
                         showWideControls = showWideControls,
+                        onSelectTab = viewModel::selectTab,
+                        onCloseTab = viewModel::closeTab,
                         onHome = { viewModel.navigate(InternalUrls.NEW_TAB) },
                         onBack = viewModel::goBack,
                         onForward = viewModel::goForward,
@@ -166,6 +170,7 @@ private fun MunsiBrowserApp(
                         onSubmitUrl = viewModel::navigate,
                         onToggleBookmark = viewModel::toggleBookmarkCurrentPage,
                         onOpenShieldPopup = { viewModel.setShowShieldPopup(true) },
+                        onToggleAgentPanel = viewModel::toggleAgentPanel,
                         onOpenExtensions = { viewModel.navigate(InternalUrls.EXTENSIONS) },
                         onOpenTabSwitcher = { viewModel.setShowTabSwitcher(true) },
                         onSetMenuExpanded = viewModel::setShowMenu,
@@ -320,6 +325,25 @@ private fun MunsiBrowserApp(
                         toolbarContent()
                     }
                 }
+            }
+
+            if (state.showAgentPanel && !state.showTabSwitcher) {
+                AgentPanelOverlay(
+                    messages = state.agentMessages,
+                    isRunning = state.agentRunning,
+                    currentStep = state.agentStep,
+                    captchaHandover = state.agentCaptchaHandover,
+                    pendingApproval = state.agentPendingApproval,
+                    onRunGoal = viewModel::runAgentGoal,
+                    onStop = viewModel::stopAgent,
+                    onResumeAfterCaptcha = viewModel::resumeAgentAfterCaptcha,
+                    onApprovePending = viewModel::approvePendingAgentAction,
+                    onDenyPending = viewModel::denyPendingAgentAction,
+                    onQuickSnapshot = viewModel::quickAgentSnapshot,
+                    onQuickScroll = viewModel::quickAgentScroll,
+                    onClose = { viewModel.setShowAgentPanel(false) },
+                    modifier = Modifier.align(androidx.compose.ui.Alignment.BottomCenter)
+                )
             }
 
             if (state.showShieldPopup) {

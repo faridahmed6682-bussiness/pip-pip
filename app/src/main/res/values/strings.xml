@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Munsi Browser</string>
+    <string name="app_name">Pip Pip</string>
     <string name="new_tab_title">New tab</string>
     <string name="incognito_tab_title">New Incognito tab</string>
-    <string name="omnibox_hint">Search or type web address</string>
+    <string name="omnibox_hint">Search or type URL</string>
     <string name="incognito_banner_title">You\'ve gone Incognito</string>
-    <string name="incognito_banner_body">Munsi Browser won\'t save your browsing history, cookies, site data, or information entered in forms in this tab. Extensions only run when allowed in Incognito.</string>
+    <string name="incognito_banner_body">Pip Pip won\'t save your browsing history, cookies, site data, or information entered in forms in this tab. Extensions only run when allowed in Incognito.</string>
     <string name="extensions_title">Extensions</string>
     <string name="extensions_search_hint">Search extensions</string>
     <string name="extensions_developer_mode">Developer mode</string>
@@ -19,23 +19,30 @@
     <string name="settings_title">Settings</string>
     <string name="bookmarks_title">Bookmarks</string>
     <string name="history_title">History</string>
-    <string name="chrome_urls_title">Chrome URLs</string>
+    <string name="chrome_urls_title">Browser URLs</string>
+    <string name="agent_title">Pip Pip Agent</string>
+    <string name="agent_stop">Stop</string>
+    <string name="agent_send">Run</string>
+    <string name="agent_prompt_hint">Ask agent to browse, read, or act…</string>
     <string name="cd_home">Home</string>
     <string name="cd_back">Back</string>
     <string name="cd_forward">Forward</string>
     <string name="cd_reload">Reload</string>
     <string name="cd_stop">Stop loading</string>
     <string name="cd_bookmark">Bookmark page</string>
-    <string name="cd_shield_popup">Content blocker popup</string>
-    <string name="cd_tabs">Switch or open tabs</string>
+    <string name="cd_shield_popup">Site info and content blocker</string>
+    <string name="cd_tabs">Show all tabs</string>
     <string name="cd_more_options">More options</string>
     <string name="cd_close_tab">Close tab</string>
     <string name="cd_new_tab">New tab</string>
     <string name="cd_incognito_mode">Incognito mode</string>
-    <string name="cd_site_info">Site information</string>
+    <string name="cd_site_info">Site information and controls</string>
     <string name="cd_find_in_page">Find in page</string>
     <string name="cd_share">Share page</string>
     <string name="cd_clear">Clear</string>
     <string name="cd_go">Go</string>
     <string name="cd_send_js">Run JavaScript</string>
+    <string name="cd_agent_panel">Pip Pip Agent</string>
+    <string name="cd_stop_agent">Stop agent</string>
+    <string name="cd_profile">Profile and Incognito</string>
 </resources>

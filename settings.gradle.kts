@@ -19,5 +19,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "Munsi Browser"
+rootProject.name = "Pip Pip"
 include(":app")

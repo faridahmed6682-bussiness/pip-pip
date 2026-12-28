@@ -147,7 +147,7 @@ class BrowserStore(private val context: Context) {
         return runCatching {
             val arr = JSONArray(raw)
             if (arr.length() == 0) return DefaultData.defaultExtensions
-            buildList {
+            val loaded = buildList {
                 for (i in 0 until arr.length()) {
                     val o = arr.getJSONObject(i)
                     val permsArr = o.optJSONArray("permissions") ?: JSONArray()
@@ -175,6 +175,10 @@ class BrowserStore(private val context: Context) {
                     )
                 }
             }
+            val missingBuiltIns = DefaultData.defaultExtensions.filter { def ->
+                loaded.none { it.id == def.id }
+            }
+            missingBuiltIns + loaded
         }.getOrDefault(DefaultData.defaultExtensions)
     }
 

@@ -1,72 +1,116 @@
-name: build
+name: Pip Pip Release (arm64-v8a)
 
 on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
   workflow_dispatch:
     inputs:
-      runner:
-        description: 'Runner'
-        required: true
+      release_tag:
+        description: 'Release tag (e.g. v1.0.0)'
+        required: false
         type: string
-        default: 'self-hosted' # ubuntu-latest
-  schedule:
-    - cron: '0 0 */16 * *'
 
 permissions:
   contents: write
-  id-token: write
-  attestations: write
 
 jobs:
-  build:
-    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.runner || 'self-hosted' }}
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          submodules: true
+  build-arm64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      LOG_FILE: /tmp/pippip_ci.log
+      KEYSTORE_PATH: /tmp/pippip-release.jks
 
-      - name: Update
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run pre-build safety & code audit
         run: |
-          cd vanadium
-          git fetch --tags
-          git checkout $(git tag | sort -V | tail -n1)
-          cd ..
-          git add vanadium
-          git config --global user.name 'github-actions[bot]'
-          git config --global user.email 'github-actions[bot]@users.noreply.github.com'
-          if ! git diff --staged --quiet; then
-            git commit -am "update"
-            git push
+          chmod +x scripts/audit.sh
+          bash scripts/audit.sh 2>&1 | tee -a "$LOG_FILE"
+
+      - name: Run JVM unit tests
+        run: |
+          ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace 2>&1 | tee -a "$LOG_FILE"
+
+      - name: Decode pinned release keystore
+        if: ${{ github.event_name != 'pull_request' }}
+        env:
+          KEYSTORE_BASE64: ${{ secrets.PIP_PIP_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error::Missing secret PIP_PIP_KEYSTORE_BASE64 (pinned keystore required for signed release)." | tee -a "$LOG_FILE"
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
+          chmod 600 "$KEYSTORE_PATH"
+
+      - name: Build signed arm64-v8a Release APK
+        env:
+          AGENT_SERVER_URL: ${{ secrets.AGENT_SERVER_URL }}
+          PIP_PIP_KEYSTORE_PATH: ${{ github.event_name != 'pull_request' && env.KEYSTORE_PATH || '' }}
+          PIP_PIP_KEYSTORE_PASSWORD: ${{ secrets.PIP_PIP_KEYSTORE_PASSWORD }}
+          PIP_PIP_KEY_ALIAS: ${{ secrets.PIP_PIP_KEY_ALIAS }}
+          PIP_PIP_KEY_PASSWORD: ${{ secrets.PIP_PIP_KEY_PASSWORD }}
+          PIP_PIP_VERSION_NAME: ${{ github.event.inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '1.0.0' }}
+          PIP_PIP_VERSION_CODE: ${{ github.run_number }}
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            ./gradlew :app:assembleDebug --no-daemon 2>&1 | tee -a "$LOG_FILE"
+          else
+            ./gradlew :app:assembleRelease --no-daemon 2>&1 | tee -a "$LOG_FILE"
           fi
 
-      - name: Build
-        env:
-          LOCAL_TEST_JKS: ${{ secrets.LOCAL_TEST_JKS }}
-          STORE_TEST_JKS: ${{ secrets.STORE_TEST_JKS }}
+      - name: Verify APK signature and arm64-only ABI
+        if: ${{ github.event_name != 'pull_request' }}
         run: |
-          echo "unix_time=$(date +%s)" >> $GITHUB_ENV
-          ./build.sh
+          APK="app/build/outputs/apk/release/app-release.apk"
+          test -f "$APK" || { echo "::error::Release APK not found at $APK" | tee -a "$LOG_FILE"; exit 1; }
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort | tail -n 1)"
+          "$APKSIGNER" verify --print-certs "$APK" 2>&1 | tee -a "$LOG_FILE"
+          cp "$APK" "pip-pip-arm64-v8a.apk"
+          sha256sum "pip-pip-arm64-v8a.apk" > "pip-pip-arm64-v8a.apk.sha256"
 
-      - name: Set
+      - name: Cleanup keystore from runner
+        if: always()
+        run: rm -f "$KEYSTORE_PATH"
+
+      - name: Write exact error lines to Job Summary on failure
+        if: failure()
         run: |
-          export VERSION=$(find chromium/src/out/release -name '*arm64-v8a.apk' | sed 's/.*\///;s/\-arm64-v8a.apk$//')
-          echo "VERSION=$VERSION" >> $GITHUB_ENV
-          mv $(find chromium/src/out/release -name '*arm64-v8a.aab') $VERSION-${{ env.unix_time }}-arm64-v8a.aab
-          mv $(find chromium/src/out/release -name '*arm64-v8a.apk') $VERSION-${{ env.unix_time }}-arm64-v8a.apk
-          mv $(find chromium/src/out/release -name '*armeabi-v7a.apk') $VERSION-${{ env.unix_time }}-armeabi-v7a.apk
+          {
+            echo "## Pip Pip CI Failure Summary"
+            echo ""
+            echo "Exact error lines from build/audit log:"
+            echo '```text'
+            if [ -f "$LOG_FILE" ]; then
+              grep -nE '(AUDIT FAIL|::error::|^e: |FAILURE:|BUILD FAILED|AssertionError|Exception:|FAILED$)' "$LOG_FILE" | tail -n 60 || tail -n 60 "$LOG_FILE"
+            else
+              echo "No log file was produced before failure."
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Publish
+      - name: Publish signed arm64-v8a release
+        if: ${{ success() && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') }}
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ env.VERSION }}
+          tag_name: ${{ github.event.inputs.release_tag || github.ref_name }}
+          name: "Pip Pip ${{ github.event.inputs.release_tag || github.ref_name }} (arm64-v8a)"
           files: |
-            ${{ env.VERSION }}-${{ env.unix_time }}-arm64-v8a.aab
-            ${{ env.VERSION }}-${{ env.unix_time }}-arm64-v8a.apk
-            ${{ env.VERSION }}-${{ env.unix_time }}-armeabi-v7a.apk
-
-      - name: Attest
-        uses: actions/attest-build-provenance@v4
-        with:
-          subject-path: |
-            ${{ env.VERSION }}-${{ env.unix_time }}-arm64-v8a.aab
-            ${{ env.VERSION }}-${{ env.unix_time }}-arm64-v8a.apk
-            ${{ env.VERSION }}-${{ env.unix_time }}-armeabi-v7a.apk
+            pip-pip-arm64-v8a.apk
+            pip-pip-arm64-v8a.apk.sha256
+          generate_release_notes: true

@@ -1,28 +1,29 @@
-# Munsi Browser for Android
+# Pip Pip
 
-A privacy-first, open-source Android web browser rewritten in **Kotlin** and **Jetpack Compose** from the imported `munsi-browser` / Titanium Browser repository.
+A dark-themed Android web browser (`com.farid.pippip`) with a Lemur-style top tab strip, rounded address bar, bundled MV3 **Pip Pip Agent** extension, content blocker, Incognito mode, Task Manager, and DevTools inspector.
 
-## Features
+## Key Features
 
-- **Tabbed Web Browsing & Incognito Mode**: Multi-tab `WebView` browser with separate Regular and Incognito (Off-the-Record) tab groups, desktop site toggle, find in page, share sheet, and optional bottom toolbar (`android-bottom-bar`).
-- **Content Blocker & Quick Popup**: Real-time `shouldInterceptRequest` ad, tracker, and cryptominer blocking with per-site pause toggle, filtering mode slider (`No filtering`, `Basic`, `Optimal`, `Complete`), and live blocked/domain telemetry.
-- **Extensions Manager (`chrome://extensions`)**: Manage Manifest V2 & V3 extensions, toggle **Allow in Incognito**, pin to toolbar, browse compatible stores (Chrome Web Store, Opera Add-ons, Edge Add-ons), and import local `manifest.json`, `.zip`, or `.crx` packages via Android's Storage Access Framework in **Developer mode**.
-- **Built-in Companion Options**: **Titanium Extension** options for Enhanced Dark Mode CSS injection and external download manager routing.
-- **Developer & Diagnostic Tools**:
-  - `chrome://task-manager` — live memory, CPU, network count, process IDs, and **End process** action.
-  - `devtools://devtools` — live Elements DOM snapshot, Console log capture & JavaScript evaluator, Network request blocker feed, and Cookies/`localStorage` viewer.
-  - `chrome://flags` — experimental feature overrides.
-  - `chrome://chrome-urls` — directory of all internal pages.
-- **Privacy & Security (`chrome://settings`)**: WebRTC IP policy (`Disable non-proxied UDP`, `Default public interface only`, `Default`), third-party cookie blocking, Do Not Track, HTTPS-Only upgrades, JavaScript toggles, customizable privacy search engine (DuckDuckGo default), bookmarks, history, and one-tap data clearing.
+- **Lemur-Style Dark Interface**: Deep charcoal theme, scrollable top tab strip with close buttons and pinned `+` new-tab button, circular tab-switcher chevron, rounded pill omnibox, toolbar Agent trigger, Extensions button, profile/Incognito chip, and overflow menu.
+- **Built-in MV3 Pip Pip Agent (Auto-Installed)**: Bundled inside `app/src/main/assets/extensions/pip_pip_agent/` with chat panel, sanitized DOM snapshot, click, type, scroll, and navigate tools. Hard-capped at **25 steps** with an **always-visible Stop button**.
+- **Strict Safety Guards (Enforced in Code)**:
+  - Never reads or types into password, OTP, PIN, or payment card fields.
+  - Detects CAPTCHAs and immediately hands control over to the user.
+  - Displays an explicit **Approval Card** before pay, send, or delete actions.
+  - Isolates all web page text inside untrusted nonce-tagged boundaries.
+- **Server-Side AI Proxy (Zero Keys in APK)**: No user-facing API key or server URL fields exist in the app. Build-time `AGENT_SERVER_URL` routes requests to your Website Builder server (see `server/agent-proxy.mjs`), which keeps `GEMINI_API_KEY`, `GROQ_API_KEY`, and `OPENROUTER_API_KEY` server-side and uses free lanes only as backup if primary keys fail.
+- **Privacy & Tools**: Request-level content blocker with filtering slider, WebRTC IP policy, Enhanced Dark Mode CSS injector, Incognito isolation, `chrome://extensions`, `chrome://task-manager`, `devtools://devtools`, and `chrome://flags`.
 
-## Building
+## CI / Signed arm64-v8a Release
 
-This project uses Gradle (Kotlin DSL), AGP 9.1.1, Kotlin, Jetpack Compose, and Material 3 targeting Android SDK 36 (minSdk 24).
+GitHub Actions (`.github/workflows/build.yml`) runs on free `ubuntu-latest`:
 
-```bash
-./gradlew assembleDebug
-```
+1. Runs `scripts/audit.sh` pre-build audit.
+2. Runs JVM unit tests (`./gradlew :app:testDebugUnitTest`).
+3. Builds and signs an **arm64-only** APK using your pinned keystore from GitHub Secrets (`PIP_PIP_KEYSTORE_BASE64`, `PIP_PIP_KEYSTORE_PASSWORD`, `PIP_PIP_KEY_ALIAS`, `PIP_PIP_KEY_PASSWORD`) and optional `AGENT_SERVER_URL`.
+4. Verifies signature with `apksigner` and publishes a signed release with SHA-256 checksum on tags or manual dispatch.
+5. Writes exact failing error lines to the GitHub Job Summary on failure.
 
-## License
+## License & Attribution
 
-Licensed under GPL-2.0. See [LICENSE](LICENSE).
+Licensed under the **GPL-2.0 License** — see [LICENSE](LICENSE). Built with gratitude to the open-source Chromium, Vanadium, and Titanium Browser contributors.

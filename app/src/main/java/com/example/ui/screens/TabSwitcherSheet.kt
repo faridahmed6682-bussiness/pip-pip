@@ -44,7 +44,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.BrowserTab
-import com.example.ui.components.MunsiOrbitalLogo
+import com.example.ui.components.PipPipLogo
 
 @Composable
 fun TabSwitcherScreen(
@@ -186,7 +186,7 @@ fun TabSwitcherScreen(
                                         modifier = Modifier.fillMaxWidth(),
                                         contentAlignment = Alignment.Center
                                     ) {
-                                        MunsiOrbitalLogo(size = 44.dp, incognito = tab.isIncognito)
+                                        PipPipLogo(size = 44.dp, incognito = tab.isIncognito)
                                     }
                                     Column {
                                         Text(

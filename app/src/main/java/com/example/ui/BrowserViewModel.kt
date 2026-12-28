@@ -23,8 +23,18 @@ import com.example.data.NetworkLogEntry
 import com.example.data.SearchEngine
 import com.example.data.ThemeMode
 import com.example.data.WebRtcPolicy
+import com.example.agent.AgentBackendClient
+import com.example.agent.AgentDomBridge
+import com.example.agent.AgentSafetyGuard
+import com.example.agent.AgentStepAction
+import com.example.agent.PageDomSnapshot
 import com.example.engine.ContentBlocker
 import com.example.engine.ExtensionInstaller
+import com.example.ui.components.AgentChatMessage
+import com.example.ui.components.PendingAgentApproval
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -54,7 +64,14 @@ data class BrowserUiState(
     val snackbarMessage: String? = null,
     val isIncognitoSwitcherFilter: Boolean = false,
     val lastWebUrl: String = "https://duckduckgo.com",
-    val initialized: Boolean = false
+    val initialized: Boolean = false,
+    // Pip Pip Agent state
+    val showAgentPanel: Boolean = false,
+    val agentRunning: Boolean = false,
+    val agentStep: Int = 0,
+    val agentMessages: List<AgentChatMessage> = emptyList(),
+    val agentCaptchaHandover: Boolean = false,
+    val agentPendingApproval: PendingAgentApproval? = null
 ) {
     val activeTab: BrowserTab
         get() = tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
@@ -70,7 +87,7 @@ data class BrowserUiState(
 
     val isBlockerActiveInCurrentTab: Boolean
         get() {
-            val shield = extensions.firstOrNull { it.id == "cjpalhdlnbpafiamejdnhcphjbkeiagm" }
+            val shield = extensions.firstOrNull { it.id == DefaultData.SHIELD_EXT_ID }
                 ?: return false
             if (!shield.enabled) return false
             if (activeTab.isIncognito && !shield.allowInIncognito) return false
@@ -79,7 +96,7 @@ data class BrowserUiState(
 
     val isTitaniumExtensionActiveInCurrentTab: Boolean
         get() {
-            val ext = extensions.firstOrNull { it.id == "titaniumextandroid0000000000001" }
+            val ext = extensions.firstOrNull { it.id == DefaultData.COMPANION_EXT_ID }
                 ?: return false
             if (!ext.enabled) return false
             if (activeTab.isIncognito && !ext.allowInIncognito) return false
@@ -738,7 +755,292 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    // --- Built-in MV3 Pip Pip Agent Controller ---
+    private var agentJob: Job? = null
+    private var pendingApprovalAction: AgentStepAction? = null
+    private var pendingApprovalSnapshot: PageDomSnapshot? = null
+    private var activeAgentGoal: String = ""
+    private var activeAgentHistory = mutableListOf<String>()
+
+    fun toggleAgentPanel() {
+        _uiState.update { it.copy(showAgentPanel = !it.showAgentPanel, showMenu = false) }
+    }
+
+    fun setShowAgentPanel(show: Boolean) {
+        _uiState.update { it.copy(showAgentPanel = show) }
+    }
+
+    private fun appendAgentMessage(role: String, text: String, badge: String = "") {
+        _uiState.update { s ->
+            s.copy(agentMessages = (s.agentMessages + AgentChatMessage(role = role, text = text, badge = badge)).takeLast(80))
+        }
+    }
+
+    fun stopAgent() {
+        agentJob?.cancel()
+        agentJob = null
+        pendingApprovalAction = null
+        pendingApprovalSnapshot = null
+        _uiState.update {
+            it.copy(
+                agentRunning = false,
+                agentCaptchaHandover = false,
+                agentPendingApproval = null
+            )
+        }
+        appendAgentMessage("system", "Agent stopped.", badge = "STOPPED")
+    }
+
+    fun quickAgentSnapshot() {
+        val wv = getActiveWebView()
+        if (wv == null || InternalUrls.isInternal(_uiState.value.activeTab.url)) {
+            appendAgentMessage("system", "Open an HTTP/HTTPS web page first to capture a sanitized DOM snapshot.")
+            return
+        }
+        viewModelScope.launch {
+            val snap = AgentDomBridge.takeSnapshot(wv)
+            if (snap == null) {
+                appendAgentMessage("system", "Could not capture DOM snapshot.")
+                return@launch
+            }
+            if (snap.captchaDetected) {
+                _uiState.update { it.copy(agentCaptchaHandover = true) }
+                appendAgentMessage("safety", "CAPTCHA detected on page. Handed over to you.", badge = "SAFETY")
+            }
+            val redacted = snap.elements.count { it.sensitive }
+            val approvalFlagged = snap.elements.count { it.requiresApproval }
+            appendAgentMessage(
+                "agent",
+                "Captured ${snap.elements.size} interactive elements on ${snap.title.ifBlank { snap.url }}.\n" +
+                    "Redacted sensitive fields: $redacted • Approval-gated actions: $approvalFlagged.",
+                badge = "DOM SNAPSHOT"
+            )
+        }
+    }
+
+    fun quickAgentScroll(direction: String) {
+        val wv = getActiveWebView()
+        if (wv == null || InternalUrls.isInternal(_uiState.value.activeTab.url)) {
+            appendAgentMessage("system", "Open a web page to scroll.")
+            return
+        }
+        viewModelScope.launch {
+            AgentDomBridge.scrollPage(wv, direction)
+            appendAgentMessage("system", "Scrolled $direction.")
+        }
+    }
+
+    fun runAgentGoal(goal: String) {
+        if (goal.isBlank()) return
+        val agentExt = _uiState.value.extensions.firstOrNull { it.id == DefaultData.PIP_PIP_AGENT_EXT_ID }
+        if (agentExt == null || !agentExt.enabled) {
+            appendAgentMessage("system", "Enable Pip Pip Agent in chrome://extensions first.")
+            return
+        }
+        if (_uiState.value.activeTab.isIncognito && !agentExt.allowInIncognito) {
+            appendAgentMessage("safety", "Pip Pip Agent is disabled in Incognito. Allow it in Extension Details if needed.", badge = "INCOGNITO")
+            return
+        }
+
+        agentJob?.cancel()
+        activeAgentGoal = goal
+        activeAgentHistory.clear()
+        pendingApprovalAction = null
+        pendingApprovalSnapshot = null
+        appendAgentMessage("user", goal)
+        _uiState.update {
+            it.copy(
+                agentRunning = true,
+                agentStep = 0,
+                agentCaptchaHandover = false,
+                agentPendingApproval = null
+            )
+        }
+        launchAgentLoop(startStep = 1)
+    }
+
+    fun resumeAgentAfterCaptcha() {
+        _uiState.update { it.copy(agentCaptchaHandover = false, agentRunning = true) }
+        appendAgentMessage("system", "Resuming after verification…")
+        val next = (_uiState.value.agentStep + 1).coerceAtMost(AgentSafetyGuard.MAX_AGENT_STEPS)
+        launchAgentLoop(startStep = next)
+    }
+
+    fun approvePendingAgentAction() {
+        val action = pendingApprovalAction ?: return
+        val snapshot = pendingApprovalSnapshot
+        pendingApprovalAction = null
+        pendingApprovalSnapshot = null
+        _uiState.update { it.copy(agentPendingApproval = null, agentRunning = true) }
+        appendAgentMessage("system", "Approved once: ${action.action}", badge = "APPROVED")
+        viewModelScope.launch {
+            val executed = executeAgentAction(action, snapshot, bypassApproval = true)
+            if (executed) {
+                activeAgentHistory.add("approved_${action.action}_${action.targetId}")
+                val next = _uiState.value.agentStep + 1
+                if (AgentSafetyGuard.isStepAllowed(next)) {
+                    launchAgentLoop(startStep = next)
+                } else {
+                    _uiState.update { it.copy(agentRunning = false) }
+                    appendAgentMessage("system", "Reached max 25 steps limit.")
+                }
+            } else {
+                _uiState.update { it.copy(agentRunning = false) }
+            }
+        }
+    }
+
+    fun denyPendingAgentAction() {
+        pendingApprovalAction = null
+        pendingApprovalSnapshot = null
+        _uiState.update { it.copy(agentPendingApproval = null, agentRunning = false) }
+        appendAgentMessage("safety", "Action cancelled by user.", badge = "CANCELLED")
+    }
+
+    private fun launchAgentLoop(startStep: Int) {
+        agentJob = viewModelScope.launch {
+            try {
+                for (step in startStep..AgentSafetyGuard.MAX_AGENT_STEPS) {
+                    if (!AgentSafetyGuard.isStepAllowed(step)) break
+                    _uiState.update { it.copy(agentStep = step) }
+
+                    val tab = _uiState.value.activeTab
+                    val wv = getActiveWebView()
+                    val snapshot = if (wv != null && !InternalUrls.isInternal(tab.url)) {
+                        AgentDomBridge.takeSnapshot(wv)
+                    } else {
+                        PageDomSnapshot(tab.url, tab.title, false, emptyList(), "")
+                    } ?: PageDomSnapshot(tab.url, tab.title, false, emptyList(), "")
+
+                    if (snapshot.captchaDetected) {
+                        _uiState.update { it.copy(agentRunning = false, agentCaptchaHandover = true) }
+                        appendAgentMessage(
+                            "safety",
+                            "CAPTCHA detected. Handed over to you — solve it on the page, then tap Resume.",
+                            badge = "CAPTCHA"
+                        )
+                        return@launch
+                    }
+
+                    val decision = AgentBackendClient.requestNextAction(
+                        goal = activeAgentGoal,
+                        stepNumber = step,
+                        snapshot = snapshot,
+                        historySummaries = activeAgentHistory
+                    ).getOrElse { err ->
+                        _uiState.update { it.copy(agentRunning = false) }
+                        appendAgentMessage("system", err.message ?: "Agent backend error.", badge = "SERVER PROXY")
+                        return@launch
+                    }
+
+                    val providerBadge = decision.providerUsed.uppercase().ifEmpty { "AGENT" }
+                    if (decision.thought.isNotBlank()) {
+                        appendAgentMessage("agent", decision.thought, badge = "$providerBadge • $step/${AgentSafetyGuard.MAX_AGENT_STEPS}")
+                    }
+
+                    when (decision.action) {
+                        "done" -> {
+                            _uiState.update { it.copy(agentRunning = false) }
+                            return@launch
+                        }
+                        "handoff" -> {
+                            _uiState.update { it.copy(agentRunning = false, agentCaptchaHandover = true) }
+                            return@launch
+                        }
+                        else -> {
+                            val ok = executeAgentAction(decision, snapshot, bypassApproval = false)
+                            if (!ok) {
+                                // Paused on approval card or blocked safely
+                                return@launch
+                            }
+                            activeAgentHistory.add("${decision.action}(${decision.targetId},${decision.direction},${decision.url.take(40)})")
+                            delay(850L)
+                        }
+                    }
+                }
+                _uiState.update { it.copy(agentRunning = false) }
+                appendAgentMessage("system", "Stopped after reaching the 25-step limit.", badge = "MAX STEPS")
+            } catch (e: CancellationException) {
+                throw e
+            }
+        }
+    }
+
+    private suspend fun executeAgentAction(
+        decision: AgentStepAction,
+        snapshot: PageDomSnapshot?,
+        bypassApproval: Boolean
+    ): Boolean {
+        val wv = getActiveWebView()
+        val targetEl = snapshot?.elements?.firstOrNull { it.id == decision.targetId }
+        val targetLabel = targetEl?.label ?: decision.text.ifBlank { decision.url }
+
+        if (!bypassApproval) {
+            val req = AgentSafetyGuard.evaluateApprovalRequirement(
+                action = decision.action,
+                targetLabel = targetLabel,
+                targetUrl = decision.url
+            )
+            if (req != null) {
+                pendingApprovalAction = decision
+                pendingApprovalSnapshot = snapshot
+                _uiState.update {
+                    it.copy(
+                        agentRunning = false,
+                        agentPendingApproval = PendingAgentApproval(
+                            action = decision.action,
+                            targetLabel = targetLabel.take(80),
+                            category = req.category,
+                            reason = req.reason
+                        )
+                    )
+                }
+                appendAgentMessage("safety", "Waiting for approval before ${req.category.label}.", badge = "APPROVAL")
+                return false
+            }
+        }
+
+        return when (decision.action) {
+            "navigate" -> {
+                if (!AgentSafetyGuard.isSafeNavigationUrl(decision.url)) {
+                    appendAgentMessage("safety", "Blocked unsafe URL scheme: ${decision.url}", badge = "BLOCKED")
+                    false
+                } else {
+                    navigate(decision.url)
+                    true
+                }
+            }
+            "scroll" -> {
+                if (wv == null) false else AgentDomBridge.scrollPage(wv, decision.direction)
+            }
+            "click" -> {
+                if (wv == null) false else {
+                    val ok = AgentDomBridge.clickElement(wv, decision.targetId)
+                    if (!ok) appendAgentMessage("system", "Element #${decision.targetId} not found.")
+                    ok
+                }
+            }
+            "type" -> {
+                if (targetEl != null && (targetEl.sensitive || AgentSafetyGuard.isSensitiveField(type = targetEl.type, ariaLabel = targetEl.label))) {
+                    appendAgentMessage("safety", "Blocked typing into sensitive field (password/OTP/card).", badge = "BLOCKED")
+                    return false
+                }
+                if (wv == null) false else {
+                    AgentDomBridge.typeIntoElement(wv, decision.targetId, decision.text).fold(
+                        onSuccess = { true },
+                        onFailure = {
+                            appendAgentMessage("safety", it.message ?: "Blocked input.", badge = "BLOCKED")
+                            false
+                        }
+                    )
+                }
+            }
+            else -> true
+        }
+    }
+
     override fun onCleared() {
+        agentJob?.cancel()
         webViews.values.forEach { it.destroy() }
         webViews.clear()
         super.onCleared()

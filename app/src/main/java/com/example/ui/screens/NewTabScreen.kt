@@ -54,7 +54,7 @@ import com.example.data.BookmarkItem
 import com.example.data.DefaultData
 import com.example.data.FilteringMode
 import com.example.data.SearchEngine
-import com.example.ui.components.MunsiOrbitalLogo
+import com.example.ui.components.PipPipLogo
 import com.example.ui.theme.SafeGreen
 
 @Composable
@@ -71,7 +71,7 @@ fun NewTabScreen(
     var searchText by remember { mutableStateOf("") }
 
     val gradientColors = if (isIncognito) {
-        listOf(MaterialTheme.colorScheme.background, Color(0xFF211834), MaterialTheme.colorScheme.background)
+        listOf(MaterialTheme.colorScheme.background, Color(0xFF1F1830), MaterialTheme.colorScheme.background)
     } else {
         listOf(MaterialTheme.colorScheme.background, MaterialTheme.colorScheme.surface, MaterialTheme.colorScheme.background)
     }
@@ -91,12 +91,12 @@ fun NewTabScreen(
             verticalArrangement = Arrangement.spacedBy(22.dp)
         ) {
             item {
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(10.dp))
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    MunsiOrbitalLogo(size = 84.dp, incognito = isIncognito)
+                    PipPipLogo(size = 82.dp, incognito = isIncognito)
                     Spacer(modifier = Modifier.height(14.dp))
                     Text(
-                        text = if (isIncognito) stringResource(R.string.incognito_banner_title) else "Munsi Browser",
+                        text = if (isIncognito) stringResource(R.string.incognito_banner_title) else "Pip Pip",
                         style = MaterialTheme.typography.headlineMedium,
                         color = MaterialTheme.colorScheme.onBackground,
                         textAlign = TextAlign.Center
@@ -106,7 +106,7 @@ fun NewTabScreen(
                         text = if (isIncognito) {
                             "Off-the-record session"
                         } else {
-                            "Private, open-source browser with extension support"
+                            "Private dark browser with built-in MV3 agent"
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -143,7 +143,6 @@ fun NewTabScreen(
                 }
             }
 
-            // Central search bar
             item {
                 Surface(
                     shape = RoundedCornerShape(28.dp),
@@ -151,7 +150,7 @@ fun NewTabScreen(
                     tonalElevation = 4.dp,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(54.dp)
+                        .height(52.dp)
                 ) {
                     Row(
                         modifier = Modifier
@@ -199,7 +198,6 @@ fun NewTabScreen(
                 }
             }
 
-            // Privacy shield metrics row
             item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
@@ -220,7 +218,6 @@ fun NewTabScreen(
                 }
             }
 
-            // Shortcuts 4-column grid (2 rows)
             item {
                 Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(
@@ -271,7 +268,6 @@ fun NewTabScreen(
                 }
             }
 
-            // Recent bookmarks list preview
             if (bookmarks.isNotEmpty() && !isIncognito) {
                 item {
                     Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -188,7 +188,7 @@ fun ChromeUrlsScreen(
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "Internal diagnostic, extension, and configuration pages built into Munsi Browser.",
+                    text = "Internal diagnostic, extension, and configuration pages built into Pip Pip.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

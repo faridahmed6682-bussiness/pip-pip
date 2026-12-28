@@ -21,57 +21,53 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.ui.theme.ChromeBlue
 import com.example.ui.theme.ShieldRed
-import com.example.ui.theme.TitaniumNavy
-import com.example.ui.theme.TitaniumOrbit
-import com.example.ui.theme.TitaniumPeriwinkle
-import com.example.ui.theme.TitaniumSurface
 
 /**
- * Draws the exact orbital motif from the repository's res/icon.svg.
+ * Twin-pip orbital logo matching Pip Pip's custom icon aesthetic.
  */
 @Composable
-fun MunsiOrbitalLogo(
+fun PipPipLogo(
     modifier: Modifier = Modifier,
     size: Dp = 64.dp,
     incognito: Boolean = false
 ) {
-    val bgColor = if (incognito) Color(0xFF2B2042) else TitaniumNavy
-    val innerColor = if (incognito) Color(0xFF392B57) else TitaniumSurface
-    val orbitColor = if (incognito) Color(0xFF6B5A91) else TitaniumOrbit
-    val moonColor = if (incognito) Color(0xFFC4B5FD) else TitaniumPeriwinkle
+    val bgColor = if (incognito) Color(0xFF211C2E) else Color(0xFF16181D)
+    val ringColor = if (incognito) Color(0xFF4A3D68) else Color(0xFF2C313C)
+    val orbitColor = if (incognito) Color(0xFF6B5A91) else Color(0xFF4C5568)
+    val primaryPip = if (incognito) Color(0xFFC4B5FD) else ChromeBlue
+    val secondaryPip = Color(0xFFE8EAED)
 
     Canvas(modifier = modifier.size(size)) {
         val w = this.size.width
         val s = w / 512f
         val center = Offset(w / 2f, w / 2f)
 
-        drawCircle(color = bgColor, radius = 236f * s, center = center)
+        drawCircle(color = bgColor, radius = 240f * s, center = center)
+        drawCircle(
+            color = ringColor,
+            radius = 186f * s,
+            center = center,
+            style = Stroke(width = 22f * s)
+        )
 
-        rotate(degrees = -30f, pivot = center) {
+        rotate(degrees = -34f, pivot = center) {
             drawOval(
                 color = orbitColor,
-                topLeft = Offset(100f * s, 178f * s),
-                size = Size(312f * s, 156f * s),
-                style = Stroke(width = 16f * s)
+                topLeft = Offset(112f * s, 184f * s),
+                size = Size(288f * s, 144f * s),
+                style = Stroke(width = 18f * s)
             )
         }
 
-        drawCircle(color = innerColor, radius = 94.5f * s, center = center)
-        drawCircle(
-            color = Color.White,
-            radius = 94.5f * s,
-            center = center,
-            style = Stroke(width = 20f * s)
-        )
-
-        drawCircle(color = moonColor, radius = 36f * s, center = Offset(391f * s, 178f * s))
-        drawCircle(color = moonColor, radius = 36f * s, center = Offset(121f * s, 334f * s))
+        drawCircle(color = primaryPip, radius = 44f * s, center = Offset(196f * s, 212f * s))
+        drawCircle(color = secondaryPip, radius = 44f * s, center = Offset(316f * s, 300f * s))
     }
 }
 
 /**
- * Draws the shield emblem used in the toolbar and extensions view.
+ * Draws the shield emblem used for content blocking status.
  */
 @Composable
 fun ShieldBadgeIcon(
@@ -81,7 +77,7 @@ fun ShieldBadgeIcon(
     label: String = "uO",
     tint: Color = ShieldRed
 ) {
-    val fill = if (active) tint else Color(0xFF68687A)
+    val fill = if (active) tint else Color(0xFF5F6368)
     Box(
         modifier = modifier.size(size),
         contentAlignment = Alignment.Center
@@ -115,7 +111,7 @@ fun ShieldBadgeIcon(
 }
 
 /**
- * Square bordered tab count badge inspired by Chrome/Titanium toolbar.
+ * Small square tab count indicator.
  */
 @Composable
 fun TabCountBadge(

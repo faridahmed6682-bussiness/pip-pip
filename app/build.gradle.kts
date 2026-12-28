@@ -8,11 +8,22 @@ android {
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.aistudio.munsibrowser.kqxmtz"
+        applicationId = "com.farid.pippip"
         minSdk = 24
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = (System.getenv("PIP_PIP_VERSION_CODE")?.toIntOrNull()) ?: 1
+        versionName = System.getenv("PIP_PIP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.0.0"
+
+        ndk {
+            abiFilters += "arm64-v8a"
+        }
+
+        // Server-side proxy endpoint injected only at build time from CI/env.
+        // No Gemini, Groq, or OpenRouter API keys are ever stored in the APK.
+        val agentServerUrl = (System.getenv("AGENT_SERVER_URL") ?: "")
+            .replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+        buildConfigField("String", "AGENT_SERVER_URL", "\"$agentServerUrl\"")
 
         vectorDrawables {
             useSupportLibrary = true
@@ -26,6 +37,15 @@ android {
             keyAlias = "androiddebugkey"
             keyPassword = "android"
         }
+        val ciKeystorePath = System.getenv("PIP_PIP_KEYSTORE_PATH")
+        if (!ciKeystorePath.isNullOrBlank() && file(ciKeystorePath).exists()) {
+            create("releasePinned") {
+                storeFile = file(ciKeystorePath)
+                storePassword = System.getenv("PIP_PIP_KEYSTORE_PASSWORD") ?: ""
+                keyAlias = System.getenv("PIP_PIP_KEY_ALIAS") ?: ""
+                keyPassword = System.getenv("PIP_PIP_KEY_PASSWORD") ?: ""
+            }
+        }
     }
 
     buildTypes {
@@ -35,7 +55,8 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = signingConfigs.getByName("debugConfig")
+            signingConfig = signingConfigs.findByName("releasePinned")
+                ?: signingConfigs.getByName("debugConfig")
         }
         debug {
             signingConfig = signingConfigs.getByName("debugConfig")
@@ -73,4 +94,5 @@ dependencies {
     implementation(libs.androidx.compose.material.icons.extended)
     implementation(libs.androidx.datastore.preferences)
     debugImplementation(libs.androidx.compose.ui.tooling)
+    testImplementation(libs.junit)
 }

@@ -46,7 +46,7 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.BrowserExtension
 import com.example.data.BrowserTab
-import com.example.ui.components.MunsiOrbitalLogo
+import com.example.ui.components.PipPipLogo
 import com.example.ui.components.ShieldBadgeIcon
 
 private data class TaskRow(
@@ -200,7 +200,7 @@ fun TaskManagerScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             when {
-                                row.kind == "browser" -> MunsiOrbitalLogo(size = 20.dp)
+                                row.kind == "browser" -> PipPipLogo(size = 20.dp)
                                 row.key == "ext:cjpalhdlnbpafiamejdnhcphjbkeiagm" ->
                                     ShieldBadgeIcon(size = 20.dp, active = true, label = "uO", tint = Color(row.accentHex))
                                 row.kind == "ext" -> Icon(

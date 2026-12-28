@@ -441,7 +441,7 @@ private fun ExtensionDetailsView(
     onNavigate: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val isTitaniumExt = extension.id == "titaniumextandroid0000000000001"
+    val isCompanionExt = extension.id == com.example.data.DefaultData.COMPANION_EXT_ID
 
     Box(
         modifier = modifier
@@ -500,7 +500,7 @@ private fun ExtensionDetailsView(
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         SwitchSettingRow(
                             title = "Allow in Incognito",
-                            subtitle = "Munsi Browser cannot prevent extensions from recording your browsing history in Incognito mode.",
+                            subtitle = "Pip Pip cannot prevent extensions from recording your browsing history in Incognito mode.",
                             checked = extension.allowInIncognito,
                             onCheckedChange = { onToggleAllowInIncognito() },
                             tag = "ext_incognito_switch"
@@ -517,7 +517,7 @@ private fun ExtensionDetailsView(
                 }
             }
 
-            if (isTitaniumExt) {
+            if (isCompanionExt) {
                 item {
                     Card(
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
@@ -525,7 +525,7 @@ private fun ExtensionDetailsView(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Text("Titanium Extension Options", style = MaterialTheme.typography.titleMedium)
+                            Text("Pip Pip Companion Options", style = MaterialTheme.typography.titleMedium)
                             SwitchSettingRow(
                                 title = "Enhanced dark mode",
                                 subtitle = "Inject smart dark CSS styles onto bright web pages.",

@@ -81,7 +81,7 @@ fun ShieldPopupDialog(
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Text(
-                    text = if (host.isNotEmpty()) host else "extensions.chrome-scheme",
+                    text = if (host.isNotEmpty()) host else "pip-pip://shield",
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                     color = popupText,
                     modifier = Modifier.padding(top = 14.dp, bottom = 8.dp)

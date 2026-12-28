@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "Pip Pip Agent",
+  "version": "1.0.0",
+  "description": "Built-in browser agent with chat panel, sanitized DOM snapshot, click, type, scroll, and navigate. Max 25 steps, always-visible Stop control, and strict safety gates.",
+  "permissions": ["activeTab", "scripting", "tabs", "sidePanel"],
+  "host_permissions": ["http://*/*", "https://*/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "side_panel": {
+    "default_path": "panel.html"
+  },
+  "action": {
+    "default_title": "Pip Pip Agent"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

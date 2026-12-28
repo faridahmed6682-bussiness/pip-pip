@@ -49,7 +49,7 @@ import com.example.data.InternalUrls
 import com.example.data.SearchEngine
 import com.example.data.ThemeMode
 import com.example.data.WebRtcPolicy
-import com.example.ui.components.MunsiOrbitalLogo
+import com.example.ui.components.PipPipLogo
 
 @Composable
 fun SettingsScreen(
@@ -229,12 +229,12 @@ fun SettingsScreen(
                         modifier = Modifier.padding(16.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        MunsiOrbitalLogo(size = 44.dp)
+                        PipPipLogo(size = 44.dp)
                         Spacer(modifier = Modifier.width(12.dp))
                         Column {
-                            Text("Munsi Browser v1.0.0", style = MaterialTheme.typography.titleMedium)
+                            Text("Pip Pip v1.0.0", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                "Privacy-first Android browser rewritten from Titanium Browser for Android (GPL-2.0).",
+                                "Licensed under GPL-2.0. Built on open-source Chromium & Vanadium foundations with credit to Titanium Browser contributors. All AI keys remain server-side.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

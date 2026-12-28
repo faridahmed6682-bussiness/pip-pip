@@ -286,7 +286,7 @@ private fun enqueueSystemDownload(
     val request = DownloadManager.Request(Uri.parse(url)).apply {
         setMimeType(mimetype)
         addRequestHeader("User-Agent", userAgent)
-        setDescription("Downloading via Munsi Browser")
+        setDescription("Downloading via Pip Pip")
         setTitle(fileName)
         setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
         setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)

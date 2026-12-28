@@ -1,6 +1,6 @@
 {
-  "name": "Munsi Browser",
-  "description": "Private, secure, open-source browser with content blocking, extensions manager, Incognito mode, DevTools inspector, Task Manager, and WebRTC IP controls.",
+  "name": "Pip Pip",
+  "description": "Fast dark-themed Android browser with Lemur-style top tab strip, built-in MV3 AI agent extension with strict safety guards, content blocking, and Incognito mode.",
   "requestFramePermissions": [],
   "majorCapabilities": []
 }

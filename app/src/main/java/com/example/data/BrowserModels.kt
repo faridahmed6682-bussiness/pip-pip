@@ -173,9 +173,29 @@ object ExtensionStoreUrls {
 }
 
 object DefaultData {
+    const val PIP_PIP_AGENT_EXT_ID = "pippipagentmv3extension000000001"
+    const val SHIELD_EXT_ID = "cjpalhdlnbpafiamejdnhcphjbkeiagm"
+    const val COMPANION_EXT_ID = "pippipcompanionext00000000000001"
+
     val defaultExtensions = listOf(
         BrowserExtension(
-            id = "cjpalhdlnbpafiamejdnhcphjbkeiagm",
+            id = PIP_PIP_AGENT_EXT_ID,
+            name = "Pip Pip Agent",
+            version = "1.0.0",
+            description = "Bundled MV3 browser agent with chat panel, sanitized DOM snapshot, click, type, scroll, and navigate. Max 25 steps, Stop always visible, safety guards enforced in code.",
+            manifestVersion = 3,
+            enabled = true,
+            allowInIncognito = false,
+            pinnedToToolbar = true,
+            isBuiltIn = true,
+            permissions = listOf("activeTab", "scripting", "tabs", "sidePanel"),
+            siteAccess = "On active tab",
+            inspectTarget = "service worker",
+            accentHex = 0xFF174EA6,
+            memoryKb = 52400
+        ),
+        BrowserExtension(
+            id = SHIELD_EXT_ID,
             name = "uBlock Shield",
             version = "1.71.0",
             description = "An efficient content blocker. Blocks ads, trackers, miners, and telemetry directly in the request pipeline.",
@@ -191,10 +211,10 @@ object DefaultData {
             memoryKb = 108884
         ),
         BrowserExtension(
-            id = "titaniumextandroid0000000000001",
-            name = "Titanium Extension",
+            id = COMPANION_EXT_ID,
+            name = "Pip Pip Companion",
             version = "1.4.2",
-            description = "Modular companion extension for enhanced dark mode CSS injection, external download manager routing, and extra privacy controls.",
+            description = "Built-in companion extension for enhanced dark mode CSS injection, external download manager routing, and extra privacy controls.",
             manifestVersion = 3,
             enabled = true,
             allowInIncognito = false,
@@ -203,7 +223,7 @@ object DefaultData {
             permissions = listOf("downloads", "activeTab", "scripting", "storage"),
             siteAccess = "On all sites",
             inspectTarget = "service worker",
-            accentHex = 0xFF50507A,
+            accentHex = 0xFF4C5568,
             memoryKb = 46200
         )
     )
