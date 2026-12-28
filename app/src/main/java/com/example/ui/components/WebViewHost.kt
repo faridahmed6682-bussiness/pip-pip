@@ -7,8 +7,11 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Environment
+import android.os.Message
+import android.view.ViewGroup
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -18,7 +21,6 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
@@ -29,6 +31,28 @@ import com.example.data.InternalUrls
 import com.example.engine.ContentBlocker
 import java.io.ByteArrayInputStream
 
+object ChromeWebViewConfig {
+    const val DESKTOP_USER_AGENT =
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+    private val WV_TOKEN_REGEX = Regex(";\\s*wv\\b")
+    private val VERSION_TOKEN_REGEX = Regex("\\s+Version/\\d+(?:\\.\\d+)*")
+
+    /**
+     * Produces a Chrome-compatible User-Agent by stripping Android WebView's "; wv"
+     * and "Version/X.X" markers while keeping the device's real Chromium version.
+     */
+    fun buildUserAgent(defaultUserAgent: String, isDesktopSite: Boolean): String {
+        if (isDesktopSite) return DESKTOP_USER_AGENT
+        val cleaned = defaultUserAgent
+            .replace(WV_TOKEN_REGEX, "")
+            .replace(VERSION_TOKEN_REGEX, "")
+            .replace(Regex("\\s{2,}"), " ")
+            .trim()
+        return cleaned.ifEmpty { defaultUserAgent }
+    }
+}
+
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun WebViewHost(
@@ -37,8 +61,8 @@ fun WebViewHost(
     extensions: List<BrowserExtension>,
     blockerActive: Boolean,
     titaniumActive: Boolean,
+    existingWebView: WebView?,
     onRegisterWebView: (String, WebView) -> Unit,
-    onUnregisterWebView: (String) -> Unit,
     onTabUpdated: (
         tabId: String,
         url: String?,
@@ -61,20 +85,30 @@ fun WebViewHost(
     val latestTitaniumActive = rememberUpdatedState(titaniumActive)
     val latestTab = rememberUpdatedState(tab)
 
-    DisposableEffect(tab.id) {
-        onDispose {
-            onUnregisterWebView(tab.id)
-        }
-    }
-
     AndroidView(
         modifier = modifier.fillMaxSize(),
         factory = { context ->
+            // Re-attach cached WebView for instant Chrome-like tab switching with zero reload
+            val reusable = existingWebView
+            if (reusable != null) {
+                (reusable.parent as? ViewGroup)?.removeView(reusable)
+                reusable.layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+                return@AndroidView reusable
+            }
+
             WebView(context).apply {
                 val wv = this
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
                 onRegisterWebView(tab.id, wv)
 
                 configureWebView(
+                    context = context,
                     webView = wv,
                     isIncognito = tab.isIncognito,
                     settings = latestSettings.value,
@@ -129,6 +163,34 @@ fun WebViewHost(
                         }
                     }
 
+                    override fun onCreateWindow(
+                        view: WebView?,
+                        isDialog: Boolean,
+                        isUserGesture: Boolean,
+                        resultMsg: Message?
+                    ): Boolean {
+                        if (view == null || resultMsg == null) return false
+                        val transport = resultMsg.obj as? WebView.WebViewTransport ?: return false
+                        val tempWebView = WebView(view.context).apply {
+                            webViewClient = object : WebViewClient() {
+                                override fun shouldOverrideUrlLoading(
+                                    popup: WebView?,
+                                    request: WebResourceRequest?
+                                ): Boolean {
+                                    val popupUrl = request?.url?.toString()
+                                    if (!popupUrl.isNullOrBlank()) {
+                                        view.loadUrl(popupUrl)
+                                    }
+                                    popup?.destroy()
+                                    return true
+                                }
+                            }
+                        }
+                        transport.webView = tempWebView
+                        resultMsg.sendToTarget()
+                        return true
+                    }
+
                     override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
                         if (consoleMessage != null) {
                             onConsoleLog(
@@ -174,12 +236,13 @@ fun WebViewHost(
                         )
                         onNetworkRequest(tab.id, reqUrl, blocked)
                         return if (blocked) {
+                            // Use HTTP 204 No Content instead of 200 text/plain to avoid SPA MIME errors
                             WebResourceResponse(
                                 "text/plain",
                                 "utf-8",
-                                200,
-                                "Blocked",
-                                mapOf("X-Munsi-Blocked" to "1"),
+                                204,
+                                "No Content",
+                                mapOf("X-PipPip-Blocked" to "1"),
                                 ByteArrayInputStream(ByteArray(0))
                             )
                         } else {
@@ -228,6 +291,15 @@ fun WebViewHost(
                                 view.evaluateJavascript(ext.customScript, null)
                             }
                     }
+
+                    override fun onRenderProcessGone(
+                        view: WebView?,
+                        detail: RenderProcessGoneDetail?
+                    ): Boolean {
+                        onDownloadNotice("Page renderer restarted safely.")
+                        view?.reload()
+                        return true
+                    }
                 }
 
                 if (!InternalUrls.isInternal(tab.url)) {
@@ -236,18 +308,38 @@ fun WebViewHost(
             }
         },
         update = { wv ->
-            wv.settings.javaScriptEnabled = settings.javaScriptEnabled
+            wv.settings.apply {
+                javaScriptEnabled = settings.javaScriptEnabled
+                domStorageEnabled = true
+                useWideViewPort = true
+                loadWithOverviewMode = true
+                layoutAlgorithm = WebSettings.LayoutAlgorithm.NORMAL
+                textZoom = 100
+                val expectedUa = ChromeWebViewConfig.buildUserAgent(
+                    defaultUserAgent = WebSettings.getDefaultUserAgent(wv.context),
+                    isDesktopSite = tab.isDesktopSite
+                )
+                if (userAgentString != expectedUa) {
+                    userAgentString = expectedUa
+                }
+            }
+            CookieManager.getInstance().setAcceptCookie(true)
             CookieManager.getInstance().setAcceptThirdPartyCookies(wv, !settings.blockThirdPartyCookies && !tab.isIncognito)
             val currentLoaded = wv.url
             if (!InternalUrls.isInternal(tab.url) && currentLoaded == null) {
                 wv.loadUrl(tab.url)
             }
+        },
+        onRelease = { wv ->
+            // Detach cleanly when switching tabs so cached WebView can re-attach instantaneously
+            (wv.parent as? ViewGroup)?.removeView(wv)
         }
     )
 }
 
 @SuppressLint("SetJavaScriptEnabled")
 private fun configureWebView(
+    context: Context,
     webView: WebView,
     isIncognito: Boolean,
     settings: BrowserSettings,
@@ -255,23 +347,37 @@ private fun configureWebView(
 ) {
     webView.settings.apply {
         javaScriptEnabled = settings.javaScriptEnabled
-        domStorageEnabled = !isIncognito
-        databaseEnabled = !isIncognito
+        // Modern SPAs (ChatGPT, Google AI Studio, Next.js, Angular) crash to a blank screen
+        // if DOM storage is disabled. Always enable it; clear Incognito cache/history on tab close.
+        domStorageEnabled = true
+        @Suppress("DEPRECATION")
+        databaseEnabled = true
+        loadsImagesAutomatically = true
+        mediaPlaybackRequiresUserGesture = false
+        javaScriptCanOpenWindowsAutomatically = true
+        setSupportMultipleWindows(true)
+
+        // Chrome Mobile parity for <meta name="viewport">, CSS flex/grid, and fixed sidebars
+        useWideViewPort = true
+        loadWithOverviewMode = true
+        layoutAlgorithm = WebSettings.LayoutAlgorithm.NORMAL
+        textZoom = 100
         setSupportZoom(true)
         builtInZoomControls = true
         displayZoomControls = false
-        useWideViewPort = isDesktopSite
-        loadWithOverviewMode = true
+
         mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
         cacheMode = if (isIncognito) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
-        if (isDesktopSite) {
-            userAgentString = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        }
+        userAgentString = ChromeWebViewConfig.buildUserAgent(
+            defaultUserAgent = WebSettings.getDefaultUserAgent(context),
+            isDesktopSite = isDesktopSite
+        )
         if (isIncognito) {
             @Suppress("DEPRECATION")
             saveFormData = false
         }
     }
+    CookieManager.getInstance().setAcceptCookie(true)
     CookieManager.getInstance().setAcceptThirdPartyCookies(webView, !settings.blockThirdPartyCookies && !isIncognito)
 }
 

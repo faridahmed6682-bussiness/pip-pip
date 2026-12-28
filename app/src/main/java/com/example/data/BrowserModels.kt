@@ -1,5 +1,6 @@
 package com.example.data
 
+import java.net.URLEncoder
 import java.util.UUID
 
 enum class ThemeMode(val label: String) {
@@ -9,11 +10,14 @@ enum class ThemeMode(val label: String) {
 }
 
 enum class SearchEngine(val label: String, val queryTemplate: String, val homeUrl: String) {
+    GOOGLE("Google", "https://www.google.com/search?q=%s", "https://www.google.com"),
     DUCKDUCKGO("DuckDuckGo", "https://duckduckgo.com/?q=%s", "https://duckduckgo.com"),
-    BRAVE("Brave Search", "https://search.brave.com/search?q=%s", "https://search.brave.com"),
-    STARTPAGE("Startpage", "https://www.startpage.com/do/search?q=%s", "https://www.startpage.com"),
-    ECOSIA("Ecosia", "https://www.ecosia.org/search?q=%s", "https://www.ecosia.org"),
-    GOOGLE("Google", "https://www.google.com/search?q=%s", "https://www.google.com")
+    BING("Bing", "https://www.bing.com/search?q=%s", "https://www.bing.com");
+
+    fun buildSearchUrl(query: String): String {
+        val encoded = URLEncoder.encode(query.trim(), "UTF-8")
+        return queryTemplate.replace("%s", encoded)
+    }
 }
 
 enum class WebRtcPolicy(val label: String, val description: String) {
@@ -115,7 +119,7 @@ data class NetworkLogEntry(
 
 data class BrowserSettings(
     val themeMode: ThemeMode = ThemeMode.DARK,
-    val searchEngine: SearchEngine = SearchEngine.DUCKDUCKGO,
+    val searchEngine: SearchEngine = SearchEngine.GOOGLE,
     val webRtcPolicy: WebRtcPolicy = WebRtcPolicy.DISABLE_NON_PROXIED_UDP,
     val filteringMode: FilteringMode = FilteringMode.OPTIMAL,
     val enhancedDarkMode: Boolean = false,

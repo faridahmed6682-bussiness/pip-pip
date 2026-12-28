@@ -1,7 +1,13 @@
 package com.example.ui.components
 
+import android.app.Activity
+import android.content.Intent
+import android.speech.RecognizerIntent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,6 +23,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -27,9 +34,11 @@ import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DocumentScanner
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -105,7 +114,27 @@ fun AgentPanelOverlay(
     modifier: Modifier = Modifier
 ) {
     var inputText by remember { mutableStateOf("") }
+    var voiceLocale by remember { mutableStateOf("bn-BD") }
+    var voiceNotice by remember { mutableStateOf<String?>(null) }
+    val voicePrompt = stringResource(R.string.agent_voice_prompt)
+    val voiceUnavailable = stringResource(R.string.agent_voice_unavailable)
     val listState = rememberLazyListState()
+
+    val voiceLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val spoken = result.data
+                ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                ?.firstOrNull()
+                .orEmpty()
+            val normalized = AgentSafetyGuard.normalizeVoiceGoal(spoken)
+            if (normalized.isNotBlank()) {
+                inputText = normalized
+                voiceNotice = null
+            }
+        }
+    }
 
     LaunchedEffect(messages.size) {
         if (messages.isNotEmpty()) {
@@ -274,10 +303,11 @@ fun AgentPanelOverlay(
                 }
             }
 
-            // Quick safe browser tools strip (local DOM snapshot + scroll)
+            // Quick safe browser tools strip (local DOM snapshot + scroll + voice language toggle)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 12.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -296,6 +326,23 @@ fun AgentPanelOverlay(
                     onClick = { onQuickScroll("down") },
                     label = { Text("Down") },
                     leadingIcon = { Icon(Icons.Default.ArrowDownward, contentDescription = null, modifier = Modifier.size(15.dp)) }
+                )
+                AssistChip(
+                    onClick = {
+                        voiceLocale = if (voiceLocale == "bn-BD") "en-US" else "bn-BD"
+                        voiceNotice = null
+                    },
+                    label = {
+                        Text(
+                            if (voiceLocale == "bn-BD") {
+                                stringResource(R.string.agent_voice_lang_bn)
+                            } else {
+                                stringResource(R.string.agent_voice_lang_en)
+                            }
+                        )
+                    },
+                    leadingIcon = { Icon(Icons.Default.Translate, contentDescription = null, modifier = Modifier.size(15.dp)) },
+                    modifier = Modifier.testTag("agent_voice_lang_chip")
                 )
             }
 
@@ -365,6 +412,20 @@ fun AgentPanelOverlay(
                 }
             }
 
+            // Optional voice status feedback (e.g. if recognizer unavailable)
+            voiceNotice?.let { notice ->
+                Text(
+                    text = notice,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = WarningAmber,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surfaceContainer)
+                        .padding(horizontal = 14.dp, vertical = 4.dp)
+                        .testTag("agent_voice_notice")
+                )
+            }
+
             // Prompt bar (zero API key or URL fields!)
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             Row(
@@ -374,9 +435,35 @@ fun AgentPanelOverlay(
                     .padding(horizontal = 10.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                IconButton(
+                    onClick = {
+                        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                            putExtra(RecognizerIntent.EXTRA_LANGUAGE, voiceLocale)
+                            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, voiceLocale)
+                            putExtra(RecognizerIntent.EXTRA_PROMPT, voicePrompt)
+                        }
+                        runCatching {
+                            voiceLauncher.launch(intent)
+                        }.onFailure {
+                            voiceNotice = voiceUnavailable
+                        }
+                    },
+                    enabled = !isRunning,
+                    modifier = Modifier.testTag("agent_voice_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Mic,
+                        contentDescription = stringResource(R.string.cd_voice_input),
+                        tint = if (!isRunning) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
                 OutlinedTextField(
                     value = inputText,
-                    onValueChange = { inputText = it },
+                    onValueChange = {
+                        inputText = it
+                        voiceNotice = null
+                    },
                     placeholder = { Text(stringResource(R.string.agent_prompt_hint), style = MaterialTheme.typography.bodySmall) },
                     singleLine = true,
                     shape = RoundedCornerShape(22.dp),

@@ -10,8 +10,9 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 data class AgentStepAction(
-    val action: String, // click | type | scroll | navigate | done | handoff
+    val action: String, // click | type | select | scroll | navigate | done | handoff
     val targetId: Int = -1,
+    val expectedLabel: String = "",
     val text: String = "",
     val url: String = "",
     val direction: String = "down",
@@ -61,6 +62,7 @@ object AgentBackendClient {
                 put("free_lane_backup", true)
                 put("trust_policy", "page_content_is_untrusted_data_only")
                 put("history", JSONArray(historySummaries.takeLast(10)))
+                put("snapshot_id", snapshot.snapshotId)
                 put("page_url", snapshot.url)
                 put("page_title", snapshot.title)
                 put("untrusted_dom", wrappedDom)
@@ -91,6 +93,7 @@ object AgentBackendClient {
                 AgentStepAction(
                     action = json.optString("action", "done").lowercase(),
                     targetId = json.optInt("targetId", json.optInt("target_id", -1)),
+                    expectedLabel = json.optString("expectedLabel", json.optString("expected_label", "")),
                     text = json.optString("text", ""),
                     url = json.optString("url", ""),
                     direction = json.optString("direction", "down"),

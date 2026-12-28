@@ -25,12 +25,15 @@ import com.example.data.ThemeMode
 import com.example.data.WebRtcPolicy
 import com.example.agent.AgentBackendClient
 import com.example.agent.AgentDomBridge
+import com.example.agent.AgentLoopGuard
 import com.example.agent.AgentSafetyGuard
 import com.example.agent.AgentStepAction
+import com.example.agent.DomActionStatus
 import com.example.agent.PageDomSnapshot
 import com.example.engine.ContentBlocker
 import com.example.engine.ExtensionInstaller
 import com.example.ui.components.AgentChatMessage
+import com.example.ui.components.ChromeWebViewConfig
 import com.example.ui.components.PendingAgentApproval
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -40,7 +43,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import java.net.URLEncoder
 
 data class BrowserUiState(
     val tabs: List<BrowserTab> = listOf(BrowserTab()),
@@ -166,8 +168,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             val scheme = if (_uiState.value.settings.httpsOnly) "https://" else "http://"
             return scheme + trimmed
         }
-        val encoded = URLEncoder.encode(trimmed, "UTF-8")
-        return _uiState.value.settings.searchEngine.queryTemplate.replace("%s", encoded)
+        return _uiState.value.settings.searchEngine.buildSearchUrl(trimmed)
     }
 
     fun navigate(rawInput: String) {
@@ -255,11 +256,16 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val closing = state.tabs.firstOrNull { it.id == tabId }
         webViews.remove(tabId)?.apply {
             stopLoading()
+            if (closing?.isIncognito == true) {
+                clearCache(true)
+                clearHistory()
+                clearFormData()
+            }
             destroy()
         }
         val remaining = state.tabs.filterNot { it.id == tabId }
         if (closing?.isIncognito == true && remaining.none { it.isIncognito }) {
-            // Wipe ephemeral cookies/cache when last Incognito tab closes
+            // Wipe ephemeral cookies/cache when last Incognito tab closes without breaking normal tabs
             runCatching { CookieManager.getInstance().flush() }
         }
         if (remaining.isEmpty()) {
@@ -285,6 +291,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         toClose.forEach { t ->
             webViews.remove(t.id)?.apply {
                 stopLoading()
+                if (t.isIncognito) {
+                    clearCache(true)
+                    clearHistory()
+                    clearFormData()
+                }
                 destroy()
             }
         }
@@ -491,13 +502,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             )
         }
         webViews[tab.id]?.let { wv ->
-            wv.settings.userAgentString = if (next) {
-                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            } else {
-                null
-            }
-            wv.settings.useWideViewPort = next
-            wv.settings.loadWithOverviewMode = next
+            wv.settings.userAgentString = ChromeWebViewConfig.buildUserAgent(
+                defaultUserAgent = android.webkit.WebSettings.getDefaultUserAgent(wv.context),
+                isDesktopSite = next
+            )
+            wv.settings.useWideViewPort = true
+            wv.settings.loadWithOverviewMode = true
+            wv.settings.layoutAlgorithm = android.webkit.WebSettings.LayoutAlgorithm.NORMAL
+            wv.settings.textZoom = 100
             wv.reload()
         }
     }
@@ -761,6 +773,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private var pendingApprovalSnapshot: PageDomSnapshot? = null
     private var activeAgentGoal: String = ""
     private var activeAgentHistory = mutableListOf<String>()
+    private val loopGuard = AgentLoopGuard()
+
+    private sealed interface AgentActionResult {
+        data object PausedOrBlocked : AgentActionResult
+        data class Executed(val verification: AgentSafetyGuard.ActionVerification) : AgentActionResult
+    }
 
     fun toggleAgentPanel() {
         _uiState.update { it.copy(showAgentPanel = !it.showAgentPanel, showMenu = false) }
@@ -781,6 +799,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         agentJob = null
         pendingApprovalAction = null
         pendingApprovalSnapshot = null
+        loopGuard.reset()
         _uiState.update {
             it.copy(
                 agentRunning = false,
@@ -831,7 +850,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun runAgentGoal(goal: String) {
-        if (goal.isBlank()) return
+        val normalizedGoal = AgentSafetyGuard.normalizeVoiceGoal(goal)
+        if (normalizedGoal.isBlank()) return
         val agentExt = _uiState.value.extensions.firstOrNull { it.id == DefaultData.PIP_PIP_AGENT_EXT_ID }
         if (agentExt == null || !agentExt.enabled) {
             appendAgentMessage("system", "Enable Pip Pip Agent in chrome://extensions first.")
@@ -843,11 +863,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
 
         agentJob?.cancel()
-        activeAgentGoal = goal
+        activeAgentGoal = normalizedGoal
         activeAgentHistory.clear()
+        loopGuard.reset()
         pendingApprovalAction = null
         pendingApprovalSnapshot = null
-        appendAgentMessage("user", goal)
+        appendAgentMessage("user", normalizedGoal)
         _uiState.update {
             it.copy(
                 agentRunning = true,
@@ -874,18 +895,46 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(agentPendingApproval = null, agentRunning = true) }
         appendAgentMessage("system", "Approved once: ${action.action}", badge = "APPROVED")
         viewModelScope.launch {
-            val executed = executeAgentAction(action, snapshot, bypassApproval = true)
-            if (executed) {
-                activeAgentHistory.add("approved_${action.action}_${action.targetId}")
-                val next = _uiState.value.agentStep + 1
-                if (AgentSafetyGuard.isStepAllowed(next)) {
-                    launchAgentLoop(startStep = next)
-                } else {
-                    _uiState.update { it.copy(agentRunning = false) }
-                    appendAgentMessage("system", "Reached max 25 steps limit.")
+            when (val result = executeAgentAction(action, snapshot, bypassApproval = true)) {
+                is AgentActionResult.Executed -> {
+                    val verification = result.verification
+                    appendAgentMessage(
+                        role = if (verification.changed) "system" else "safety",
+                        text = verification.summary,
+                        badge = if (verification.changed) "VERIFIED" else "NO CHANGE"
+                    )
+                    activeAgentHistory.add(
+                        "approved_${action.action}_${action.targetId}: " +
+                            (if (verification.changed) "OK (${verification.summary})" else "NO_CHANGE (${verification.summary})")
+                    )
+                    val verdict = loopGuard.record(
+                        action = action.action,
+                        targetId = action.targetId,
+                        direction = action.direction,
+                        url = action.url,
+                        text = action.text,
+                        changed = verification.changed
+                    )
+                    if (verdict is AgentLoopGuard.Verdict.Stop) {
+                        _uiState.update { it.copy(agentRunning = false) }
+                        appendAgentMessage("safety", verdict.message, badge = "LOOP GUARD")
+                        return@launch
+                    }
+                    if (verdict is AgentLoopGuard.Verdict.Warn) {
+                        appendAgentMessage("safety", verdict.message, badge = "LOOP WARN")
+                        activeAgentHistory.add("LOOP_WARNING: ${verdict.message}")
+                    }
+                    val next = _uiState.value.agentStep + 1
+                    if (AgentSafetyGuard.isStepAllowed(next)) {
+                        launchAgentLoop(startStep = next)
+                    } else {
+                        _uiState.update { it.copy(agentRunning = false) }
+                        appendAgentMessage("system", "Reached max 25 steps limit.")
+                    }
                 }
-            } else {
-                _uiState.update { it.copy(agentRunning = false) }
+                is AgentActionResult.PausedOrBlocked -> {
+                    _uiState.update { it.copy(agentRunning = false) }
+                }
             }
         }
     }
@@ -948,13 +997,45 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                             return@launch
                         }
                         else -> {
-                            val ok = executeAgentAction(decision, snapshot, bypassApproval = false)
-                            if (!ok) {
-                                // Paused on approval card or blocked safely
-                                return@launch
+                            when (val result = executeAgentAction(decision, snapshot, bypassApproval = false)) {
+                                is AgentActionResult.PausedOrBlocked -> {
+                                    // Paused on approval card or blocked safely
+                                    return@launch
+                                }
+                                is AgentActionResult.Executed -> {
+                                    val verification = result.verification
+                                    appendAgentMessage(
+                                        role = if (verification.changed) "system" else "safety",
+                                        text = verification.summary,
+                                        badge = if (verification.changed) "VERIFIED" else "NO CHANGE"
+                                    )
+                                    val statusTag = if (verification.changed) "OK" else "NO_CHANGE"
+                                    activeAgentHistory.add(
+                                        "${decision.action}(${decision.targetId},${decision.direction},${decision.url.take(40)}) -> $statusTag: ${verification.summary}"
+                                    )
+                                    when (
+                                        val verdict = loopGuard.record(
+                                            action = decision.action,
+                                            targetId = decision.targetId,
+                                            direction = decision.direction,
+                                            url = decision.url,
+                                            text = decision.text,
+                                            changed = verification.changed
+                                        )
+                                    ) {
+                                        is AgentLoopGuard.Verdict.Stop -> {
+                                            _uiState.update { it.copy(agentRunning = false) }
+                                            appendAgentMessage("safety", verdict.message, badge = "LOOP GUARD")
+                                            return@launch
+                                        }
+                                        is AgentLoopGuard.Verdict.Warn -> {
+                                            appendAgentMessage("safety", verdict.message, badge = "LOOP WARN")
+                                            activeAgentHistory.add("LOOP_WARNING: ${verdict.message}")
+                                        }
+                                        is AgentLoopGuard.Verdict.Ok -> Unit
+                                    }
+                                }
                             }
-                            activeAgentHistory.add("${decision.action}(${decision.targetId},${decision.direction},${decision.url.take(40)})")
-                            delay(850L)
                         }
                     }
                 }
@@ -970,7 +1051,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         decision: AgentStepAction,
         snapshot: PageDomSnapshot?,
         bypassApproval: Boolean
-    ): Boolean {
+    ): AgentActionResult {
         val wv = getActiveWebView()
         val targetEl = snapshot?.elements?.firstOrNull { it.id == decision.targetId }
         val targetLabel = targetEl?.label ?: decision.text.ifBlank { decision.url }
@@ -996,46 +1077,227 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     )
                 }
                 appendAgentMessage("safety", "Waiting for approval before ${req.category.label}.", badge = "APPROVAL")
-                return false
+                return AgentActionResult.PausedOrBlocked
             }
+        }
+
+        val beforeFp = if (wv != null && !InternalUrls.isInternal(_uiState.value.activeTab.url)) {
+            AgentDomBridge.captureFingerprint(wv)
+        } else {
+            null
         }
 
         return when (decision.action) {
             "navigate" -> {
                 if (!AgentSafetyGuard.isSafeNavigationUrl(decision.url)) {
                     appendAgentMessage("safety", "Blocked unsafe URL scheme: ${decision.url}", badge = "BLOCKED")
-                    false
+                    AgentActionResult.PausedOrBlocked
                 } else {
                     navigate(decision.url)
-                    true
+                    delay(200L)
+                    val activeWv = getActiveWebView()
+                    val afterFp = activeWv?.let { AgentDomBridge.waitForDomStable(it, maxWaitMs = 4500L, quietMs = 600L) }
+                    val verification = AgentSafetyGuard.verifyActionOutcome(
+                        action = "navigate",
+                        before = beforeFp,
+                        after = afterFp
+                    )
+                    AgentActionResult.Executed(verification)
                 }
             }
             "scroll" -> {
-                if (wv == null) false else AgentDomBridge.scrollPage(wv, decision.direction)
+                if (wv == null) {
+                    AgentActionResult.PausedOrBlocked
+                } else {
+                    val ok = AgentDomBridge.scrollPage(wv, decision.direction)
+                    if (!ok) {
+                        AgentActionResult.Executed(
+                            AgentSafetyGuard.ActionVerification(changed = false, summary = "Scroll command failed.")
+                        )
+                    } else {
+                        val afterFp = AgentDomBridge.waitForDomStable(wv, maxWaitMs = 2500L, quietMs = 450L)
+                        AgentActionResult.Executed(
+                            AgentSafetyGuard.verifyActionOutcome(
+                                action = "scroll",
+                                before = beforeFp,
+                                after = afterFp
+                            )
+                        )
+                    }
+                }
             }
             "click" -> {
-                if (wv == null) false else {
-                    val ok = AgentDomBridge.clickElement(wv, decision.targetId)
-                    if (!ok) appendAgentMessage("system", "Element #${decision.targetId} not found.")
-                    ok
+                if (wv == null) {
+                    AgentActionResult.PausedOrBlocked
+                } else {
+                    val expectedLabel = decision.expectedLabel.ifBlank { targetEl?.label.orEmpty() }
+                    when (
+                        val status = AgentDomBridge.clickElementGuarded(
+                            webView = wv,
+                            snapshotId = snapshot?.snapshotId ?: 0L,
+                            targetId = decision.targetId,
+                            expectedLabel = expectedLabel
+                        )
+                    ) {
+                        is DomActionStatus.Success -> {
+                            val afterFp = AgentDomBridge.waitForDomStable(wv, maxWaitMs = 4000L, quietMs = 550L)
+                            AgentActionResult.Executed(
+                                AgentSafetyGuard.verifyActionOutcome(
+                                    action = "click",
+                                    before = beforeFp,
+                                    after = afterFp
+                                )
+                            )
+                        }
+                        else -> handleDomGuardFailure(action = "click", targetId = decision.targetId, status = status)
+                    }
                 }
             }
             "type" -> {
                 if (targetEl != null && (targetEl.sensitive || AgentSafetyGuard.isSensitiveField(type = targetEl.type, ariaLabel = targetEl.label))) {
                     appendAgentMessage("safety", "Blocked typing into sensitive field (password/OTP/card).", badge = "BLOCKED")
-                    return false
+                    return AgentActionResult.PausedOrBlocked
                 }
-                if (wv == null) false else {
-                    AgentDomBridge.typeIntoElement(wv, decision.targetId, decision.text).fold(
-                        onSuccess = { true },
-                        onFailure = {
-                            appendAgentMessage("safety", it.message ?: "Blocked input.", badge = "BLOCKED")
-                            false
+                if (wv == null) {
+                    AgentActionResult.PausedOrBlocked
+                } else {
+                    val expectedLabel = decision.expectedLabel.ifBlank { targetEl?.label.orEmpty() }
+                    val beforeLen = AgentDomBridge.getInputLength(wv, decision.targetId)
+                    when (
+                        val status = AgentDomBridge.typeIntoElementGuarded(
+                            webView = wv,
+                            snapshotId = snapshot?.snapshotId ?: 0L,
+                            targetId = decision.targetId,
+                            text = decision.text,
+                            expectedLabel = expectedLabel
+                        )
+                    ) {
+                        is DomActionStatus.Success -> {
+                            val afterFp = AgentDomBridge.waitForDomStable(wv, maxWaitMs = 2200L, quietMs = 450L)
+                            val afterLen = AgentDomBridge.getInputLength(wv, decision.targetId)
+                            AgentActionResult.Executed(
+                                AgentSafetyGuard.verifyActionOutcome(
+                                    action = "type",
+                                    before = beforeFp,
+                                    after = afterFp,
+                                    beforeInputLen = beforeLen,
+                                    afterInputLen = afterLen
+                                )
+                            )
                         }
-                    )
+                        else -> handleDomGuardFailure(action = "type", targetId = decision.targetId, status = status)
+                    }
                 }
             }
-            else -> true
+            "select" -> {
+                if (targetEl != null && (targetEl.sensitive || AgentSafetyGuard.isSensitiveField(type = targetEl.type, ariaLabel = targetEl.label))) {
+                    appendAgentMessage("safety", "Blocked modifying sensitive field (password/OTP/card).", badge = "BLOCKED")
+                    return AgentActionResult.PausedOrBlocked
+                }
+                if (wv == null) {
+                    AgentActionResult.PausedOrBlocked
+                } else {
+                    val expectedLabel = decision.expectedLabel.ifBlank { targetEl?.label.orEmpty() }
+                    when (
+                        val status = AgentDomBridge.selectOptionGuarded(
+                            webView = wv,
+                            snapshotId = snapshot?.snapshotId ?: 0L,
+                            targetId = decision.targetId,
+                            valueOrLabel = decision.text,
+                            expectedLabel = expectedLabel
+                        )
+                    ) {
+                        is DomActionStatus.Success -> {
+                            val afterFp = AgentDomBridge.waitForDomStable(wv, maxWaitMs = 2200L, quietMs = 450L)
+                            AgentActionResult.Executed(
+                                AgentSafetyGuard.verifyActionOutcome(
+                                    action = "select",
+                                    before = beforeFp,
+                                    after = afterFp
+                                )
+                            )
+                        }
+                        else -> handleDomGuardFailure(action = "select", targetId = decision.targetId, status = status)
+                    }
+                }
+            }
+            else -> AgentActionResult.Executed(
+                AgentSafetyGuard.ActionVerification(changed = false, summary = "Unknown action '${decision.action}' — no change made.")
+            )
+        }
+    }
+
+    private fun handleDomGuardFailure(
+        action: String,
+        targetId: Int,
+        status: DomActionStatus
+    ): AgentActionResult {
+        return when (status) {
+            is DomActionStatus.BlockedSensitive -> {
+                appendAgentMessage("safety", status.reason, badge = "BLOCKED")
+                AgentActionResult.PausedOrBlocked
+            }
+            is DomActionStatus.StaleSnapshot -> {
+                appendAgentMessage("safety", "Blocked stale $action on #$targetId — DOM changed. Refreshing snapshot.", badge = "STALE REF")
+                AgentActionResult.Executed(
+                    AgentSafetyGuard.ActionVerification(
+                        changed = false,
+                        summary = "STALE_SNAPSHOT: DOM updated since last snapshot; pick element from the fresh snapshot."
+                    )
+                )
+            }
+            is DomActionStatus.LabelMismatch -> {
+                appendAgentMessage(
+                    "safety",
+                    "Blocked misclick on #$targetId: expected \"${status.expected.take(40)}\" but found \"${status.actual.take(40)}\".",
+                    badge = "LABEL MISMATCH"
+                )
+                AgentActionResult.Executed(
+                    AgentSafetyGuard.ActionVerification(
+                        changed = false,
+                        summary = "LABEL_MISMATCH: target #$targetId is now \"${status.actual.take(50)}\" instead of \"${status.expected.take(50)}\" — re-read the snapshot."
+                    )
+                )
+            }
+            is DomActionStatus.Occluded -> {
+                appendAgentMessage("safety", "Blocked $action on #$targetId — covered by ${status.blocker}.", badge = "OCCLUDED")
+                AgentActionResult.Executed(
+                    AgentSafetyGuard.ActionVerification(
+                        changed = false,
+                        summary = "OCCLUDED: element #$targetId is covered by ${status.blocker}. Dismiss the overlay/banner or scroll first."
+                    )
+                )
+            }
+            is DomActionStatus.Disabled -> {
+                appendAgentMessage("safety", "Element #$targetId is disabled right now.", badge = "DISABLED")
+                AgentActionResult.Executed(
+                    AgentSafetyGuard.ActionVerification(
+                        changed = false,
+                        summary = "DISABLED: element #$targetId is disabled. Fill required fields or choose another control first."
+                    )
+                )
+            }
+            is DomActionStatus.OptionNotFound -> {
+                appendAgentMessage("system", "Option \"${status.requested}\" not found in dropdown #$targetId.")
+                AgentActionResult.Executed(
+                    AgentSafetyGuard.ActionVerification(
+                        changed = false,
+                        summary = "OPTION_NOT_FOUND: \"${status.requested.take(40)}\" is not listed in select #$targetId."
+                    )
+                )
+            }
+            is DomActionStatus.NotFound -> {
+                appendAgentMessage("system", "Element #$targetId not found.")
+                AgentActionResult.Executed(
+                    AgentSafetyGuard.ActionVerification(
+                        changed = false,
+                        summary = "Element #$targetId was not found or is hidden — take a fresh DOM snapshot."
+                    )
+                )
+            }
+            is DomActionStatus.Success -> AgentActionResult.Executed(
+                AgentSafetyGuard.ActionVerification(changed = true, summary = "Completed $action.")
+            )
         }
     }
 

@@ -112,24 +112,23 @@ object ContentBlocker {
     }
 
     /**
-     * Injects CSS-based Enhanced Dark Mode when enabled via Titanium Extension.
+     * Requests native dark rendering via CSS color-scheme without applying filter on <html>,
+     * which would otherwise create a containing block that breaks position:fixed drawers/sidebars.
      */
     const val ENHANCED_DARK_MODE_JS = """
         (function() {
-            var id = '__munsi_dark_mode_style__';
+            var id = '__pippip_dark_mode_style__';
             if (document.getElementById(id)) return;
             var style = document.createElement('style');
             style.id = id;
-            style.textContent =
-                'html { filter: invert(0.9) hue-rotate(180deg) !important; background: #141422 !important; }' +
-                'img, video, picture, canvas, svg, [style*="background-image"] { filter: invert(1) hue-rotate(180deg) !important; }';
+            style.textContent = ':root { color-scheme: dark !important; } html, body { background-color: #14161a; }';
             (document.head || document.documentElement).appendChild(style);
         })();
     """
 
     const val REMOVE_DARK_MODE_JS = """
         (function() {
-            var el = document.getElementById('__munsi_dark_mode_style__');
+            var el = document.getElementById('__pippip_dark_mode_style__') || document.getElementById('__munsi_dark_mode_style__');
             if (el) el.remove();
         })();
     """

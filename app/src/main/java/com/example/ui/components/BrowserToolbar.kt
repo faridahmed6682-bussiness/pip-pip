@@ -134,9 +134,7 @@ fun BrowserToolbar(
     val tabListState = rememberLazyListState()
 
     LaunchedEffect(tab.url, isFocused) {
-        if (!isFocused) {
-            omniboxText = displayUrl(tab.url)
-        }
+        omniboxText = if (isFocused) displayFullUrl(tab.url) else displayUrl(tab.url)
     }
 
     LaunchedEffect(tab.id, tabs.size) {
@@ -333,8 +331,10 @@ fun BrowserToolbar(
                                         .testTag("omnibox_input")
                                         .onFocusChanged { focusState ->
                                             isFocused = focusState.isFocused
-                                            if (focusState.isFocused && tab.url == InternalUrls.NEW_TAB) {
-                                                omniboxText = ""
+                                            omniboxText = if (focusState.isFocused) {
+                                                displayFullUrl(tab.url)
+                                            } else {
+                                                displayUrl(tab.url)
                                             }
                                         }
                                 )
@@ -756,6 +756,15 @@ fun FindInPageBar(
     }
 }
 
-private fun displayUrl(url: String): String {
+private fun displayFullUrl(url: String): String {
     return if (url == InternalUrls.NEW_TAB) "" else url
+}
+
+private fun displayUrl(url: String): String {
+    if (url == InternalUrls.NEW_TAB) return ""
+    if (InternalUrls.isInternal(url)) return url
+    return runCatching {
+        val host = java.net.URI(url).host.orEmpty()
+        host.removePrefix("www.").ifBlank { url }
+    }.getOrDefault(url)
 }

@@ -35,7 +35,7 @@ class BrowserStore(private val context: Context) {
             }
             BrowserSettings(
                 themeMode = runCatching { ThemeMode.valueOf(o.optString("themeMode", "DARK")) }.getOrDefault(ThemeMode.DARK),
-                searchEngine = runCatching { SearchEngine.valueOf(o.optString("searchEngine", "DUCKDUCKGO")) }.getOrDefault(SearchEngine.DUCKDUCKGO),
+                searchEngine = runCatching { SearchEngine.valueOf(o.optString("searchEngine", "GOOGLE")) }.getOrDefault(SearchEngine.GOOGLE),
                 webRtcPolicy = runCatching { WebRtcPolicy.valueOf(o.optString("webRtcPolicy", "DISABLE_NON_PROXIED_UDP")) }.getOrDefault(WebRtcPolicy.DISABLE_NON_PROXIED_UDP),
                 filteringMode = runCatching { FilteringMode.valueOf(o.optString("filteringMode", "OPTIMAL")) }.getOrDefault(FilteringMode.OPTIMAL),
                 enhancedDarkMode = o.optBoolean("enhancedDarkMode", false),

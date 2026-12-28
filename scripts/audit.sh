@@ -47,6 +47,11 @@ if grep -rn 'Munsi Browser' app/src/main; then
   fail "Stale 'Munsi Browser' string found in app/src/main"
 fi
 
+# 9. Verify default search engine is Google with DuckDuckGo and Bing choices
+grep -q 'val searchEngine: SearchEngine = SearchEngine.GOOGLE' app/src/main/java/com/example/data/BrowserModels.kt || fail "Default searchEngine must be SearchEngine.GOOGLE"
+grep -q 'DUCKDUCKGO(' app/src/main/java/com/example/data/BrowserModels.kt || fail "Missing DuckDuckGo search engine option"
+grep -q 'BING(' app/src/main/java/com/example/data/BrowserModels.kt || fail "Missing Bing search engine option"
+
 if [ "$FAIL" -ne 0 ]; then
   echo "=== Audit FAILED ==="
   exit 1

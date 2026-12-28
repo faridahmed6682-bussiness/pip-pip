@@ -303,21 +303,23 @@ private fun MunsiBrowserApp(
                                 onNavigate = viewModel::navigate
                             )
 
-                            else -> WebViewHost(
-                                tab = activeTab,
-                                settings = state.settings,
-                                extensions = state.extensions,
-                                blockerActive = state.isBlockerActiveInCurrentTab,
-                                titaniumActive = state.isTitaniumExtensionActiveInCurrentTab,
-                                onRegisterWebView = viewModel::registerWebView,
-                                onUnregisterWebView = viewModel::unregisterWebView,
-                                onTabUpdated = viewModel::updateTabState,
-                                onPageVisited = viewModel::recordPageVisit,
-                                onNetworkRequest = viewModel::recordNetworkRequest,
-                                onConsoleLog = viewModel::recordConsoleMessage,
-                                onFindResult = viewModel::updateFindMatches,
-                                onDownloadNotice = viewModel::showMessage
-                            )
+                            else -> androidx.compose.runtime.key(activeTab.id) {
+                                WebViewHost(
+                                    tab = activeTab,
+                                    settings = state.settings,
+                                    extensions = state.extensions,
+                                    blockerActive = state.isBlockerActiveInCurrentTab,
+                                    titaniumActive = state.isTitaniumExtensionActiveInCurrentTab,
+                                    existingWebView = viewModel.getWebView(activeTab.id),
+                                    onRegisterWebView = viewModel::registerWebView,
+                                    onTabUpdated = viewModel::updateTabState,
+                                    onPageVisited = viewModel::recordPageVisit,
+                                    onNetworkRequest = viewModel::recordNetworkRequest,
+                                    onConsoleLog = viewModel::recordConsoleMessage,
+                                    onFindResult = viewModel::updateFindMatches,
+                                    onDownloadNotice = viewModel::showMessage
+                                )
+                            }
                         }
                     }
 

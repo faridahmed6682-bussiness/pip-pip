@@ -133,4 +133,231 @@ object AgentSafetyGuard {
             append("</untrusted_page_content nonce=\"$nonce\">")
         }
     }
+
+    /**
+     * Checks that a live DOM element's label still matches the expected label from the
+     * snapshot/model before clicking or typing, preventing misclicks after dynamic DOM shifts.
+     * Blank expected labels pass (no expectation provided).
+     */
+    fun matchesExpectedLabel(expectedLabel: String, liveLabel: String): Boolean {
+        val exp = normalizeLabelForMatch(expectedLabel)
+        if (exp.isEmpty() || exp == "[redacted_sensitive_field]") return true
+        val live = normalizeLabelForMatch(liveLabel)
+        if (live.isEmpty()) return false
+        if (live == exp || live.contains(exp) || exp.contains(live)) return true
+
+        val expTokens = exp.split(' ').filter { it.length >= 2 }.toSet()
+        val liveTokens = live.split(' ').filter { it.length >= 2 }.toSet()
+        if (expTokens.isEmpty() || liveTokens.isEmpty()) return false
+        val overlap = expTokens.intersect(liveTokens).size
+        return overlap.toFloat() / expTokens.size.coerceAtMost(liveTokens.size) >= 0.6f
+    }
+
+    private fun normalizeLabelForMatch(raw: String): String {
+        return raw
+            .lowercase()
+            .replace(Regex("[^\\p{L}\\p{M}\\p{N}\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+    }
+
+    fun isSnapshotFresh(expectedSnapshotId: Long, currentSnapshotId: Long): Boolean {
+        return expectedSnapshotId > 0L && expectedSnapshotId == currentSnapshotId
+    }
+
+    /**
+     * Cleans speech-to-text transcripts (Bengali or English) by collapsing whitespace,
+     * trimming stray punctuation, and removing common leading filler phrases without
+     * losing the user's actual instruction.
+     */
+    fun normalizeVoiceGoal(raw: String): String {
+        val collapsed = raw
+            .replace("\u0000", "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .trim(',', '.', '।', '!', ';', ':')
+            .trim()
+        if (collapsed.isEmpty()) return ""
+
+        val fillerRegex = Regex(
+            pattern = "^((uh|um|er|ah|hey|hi|hello|ok|okay|please|can you|could you|would you|আচ্ছা|একটু|দয়া করে|দয়া করে|প্লিজ|শোনো|হ্যালো|ওকে)[,\\s।]*)+",
+            option = RegexOption.IGNORE_CASE
+        )
+        val stripped = collapsed.replace(fillerRegex, "").trim()
+        return stripped.ifBlank { collapsed }
+    }
+
+    data class DomFingerprint(
+        val url: String,
+        val readyState: String,
+        val elementCount: Int,
+        val textLength: Int,
+        val scrollY: Int,
+        val scrollHeight: Int
+    )
+
+    data class ActionVerification(
+        val changed: Boolean,
+        val summary: String
+    )
+
+    fun verifyActionOutcome(
+        action: String,
+        before: DomFingerprint?,
+        after: DomFingerprint?,
+        beforeInputLen: Int? = null,
+        afterInputLen: Int? = null
+    ): ActionVerification {
+        val normAction = action.trim().lowercase()
+        if (normAction == "done" || normAction == "handoff" || normAction == "dom_snapshot") {
+            return ActionVerification(changed = true, summary = "Completed $normAction.")
+        }
+        if (before == null || after == null) {
+            return ActionVerification(
+                changed = false,
+                summary = "Could not verify page state after $normAction."
+            )
+        }
+        if (before.url != after.url && after.url.isNotBlank()) {
+            return ActionVerification(
+                changed = true,
+                summary = "URL changed to ${after.url.take(120)}."
+            )
+        }
+
+        val elemDelta = after.elementCount - before.elementCount
+        val textDelta = after.textLength - before.textLength
+        val scrollDelta = after.scrollY - before.scrollY
+        val heightDelta = after.scrollHeight - before.scrollHeight
+
+        return when (normAction) {
+            "type" -> {
+                if (beforeInputLen != null && afterInputLen != null && afterInputLen >= 0 && beforeInputLen != afterInputLen) {
+                    ActionVerification(
+                        changed = true,
+                        summary = "Input length updated ($beforeInputLen -> $afterInputLen chars)."
+                    )
+                } else if (elemDelta != 0 || kotlin.math.abs(textDelta) >= 8 || kotlin.math.abs(heightDelta) >= 24) {
+                    ActionVerification(
+                        changed = true,
+                        summary = "Page updated after typing (elements ${before.elementCount} -> ${after.elementCount})."
+                    )
+                } else {
+                    ActionVerification(
+                        changed = false,
+                        summary = "No change detected after typing — input may be read-only, obscured, or already held the same length."
+                    )
+                }
+            }
+            "scroll" -> {
+                if (kotlin.math.abs(scrollDelta) > 10 || kotlin.math.abs(heightDelta) >= 24 || elemDelta != 0) {
+                    ActionVerification(
+                        changed = true,
+                        summary = "Scrolled (${before.scrollY}px -> ${after.scrollY}px, elements ${before.elementCount} -> ${after.elementCount})."
+                    )
+                } else {
+                    ActionVerification(
+                        changed = false,
+                        summary = "Page did not scroll — likely already at the top or bottom boundary."
+                    )
+                }
+            }
+            "navigate" -> {
+                if (elemDelta != 0 || kotlin.math.abs(textDelta) >= 8 || after.readyState == "complete" && before.readyState != "complete") {
+                    ActionVerification(
+                        changed = true,
+                        summary = "Page reloaded/navigated (${after.elementCount} elements)."
+                    )
+                } else {
+                    ActionVerification(
+                        changed = false,
+                        summary = "Page did not change after navigate request."
+                    )
+                }
+            }
+            else -> {
+                if (elemDelta != 0 || kotlin.math.abs(textDelta) >= 8 || kotlin.math.abs(scrollDelta) >= 24 || kotlin.math.abs(heightDelta) >= 24) {
+                    ActionVerification(
+                        changed = true,
+                        summary = "DOM updated after $normAction (elements ${before.elementCount} -> ${after.elementCount}, text ${if (textDelta >= 0) "+$textDelta" else "$textDelta"} chars)."
+                    )
+                } else {
+                    ActionVerification(
+                        changed = false,
+                        summary = "Page did not change after $normAction — try a different element, scroll to reveal it, or verify the page state."
+                    )
+                }
+            }
+        }
+    }
 }
+
+/**
+ * Prevents autonomous agents (especially smaller or free backup models) from spinning
+ * in endless loops when an action repeats or makes no visible progress.
+ */
+class AgentLoopGuard(
+    private val warnRepeats: Int = 2,
+    private val maxRepeats: Int = 3,
+    private val maxConsecutiveNoChange: Int = 4
+) {
+    sealed interface Verdict {
+        data object Ok : Verdict
+        data class Warn(val message: String) : Verdict
+        data class Stop(val message: String) : Verdict
+    }
+
+    private val actionCounts = mutableMapOf<String, Int>()
+    private var consecutiveNoChange = 0
+
+    fun signature(
+        action: String,
+        targetId: Int,
+        direction: String,
+        url: String,
+        text: String
+    ): String {
+        val normAction = action.trim().lowercase()
+        val normDir = direction.trim().lowercase()
+        val normUrl = url.trim().lowercase().take(120)
+        val normText = text.trim().lowercase().replace(Regex("\\s+"), " ").take(48)
+        return "$normAction|$targetId|$normDir|$normUrl|$normText"
+    }
+
+    fun record(
+        action: String,
+        targetId: Int,
+        direction: String = "",
+        url: String = "",
+        text: String = "",
+        changed: Boolean
+    ): Verdict {
+        val sig = signature(action, targetId, direction, url, text)
+        val count = (actionCounts[sig] ?: 0) + 1
+        actionCounts[sig] = count
+
+        consecutiveNoChange = if (changed) 0 else consecutiveNoChange + 1
+
+        return when {
+            count >= maxRepeats -> Verdict.Stop(
+                "Loop guard stopped the agent: repeated identical action '$action' ($count times)."
+            )
+            consecutiveNoChange >= maxConsecutiveNoChange -> Verdict.Stop(
+                "Loop guard stopped the agent: $consecutiveNoChange consecutive actions caused no page change."
+            )
+            count == warnRepeats -> Verdict.Warn(
+                "Warning: action '$action' already ran $count times. Choose a different element or approach."
+            )
+            consecutiveNoChange == maxConsecutiveNoChange - 1 -> Verdict.Warn(
+                "Warning: $consecutiveNoChange consecutive steps had no visible page change. Re-inspect the DOM before retrying."
+            )
+            else -> Verdict.Ok
+        }
+    }
+
+    fun reset() {
+        actionCounts.clear()
+        consecutiveNoChange = 0
+    }
+}
+

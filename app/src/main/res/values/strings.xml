@@ -44,5 +44,10 @@
     <string name="cd_send_js">Run JavaScript</string>
     <string name="cd_agent_panel">Pip Pip Agent</string>
     <string name="cd_stop_agent">Stop agent</string>
+    <string name="cd_voice_input">Voice input</string>
+    <string name="agent_voice_prompt">Speak your browser task…</string>
+    <string name="agent_voice_unavailable">Voice input service is not available on this device.</string>
+    <string name="agent_voice_lang_bn">বাং</string>
+    <string name="agent_voice_lang_en">EN</string>
     <string name="cd_profile">Profile and Incognito</string>
 </resources>

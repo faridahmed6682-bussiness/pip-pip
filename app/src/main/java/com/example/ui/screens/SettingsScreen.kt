@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -294,11 +295,13 @@ fun SettingsScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .heightIn(min = 48.dp)
                                 .clickable {
                                     onSetSearchEngine(engine)
                                     showSearchDialog = false
                                 }
-                                .padding(vertical = 8.dp),
+                                .padding(vertical = 4.dp)
+                                .testTag("settings_search_engine_${engine.name.lowercase()}"),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             RadioButton(
@@ -308,7 +311,16 @@ fun SettingsScreen(
                                     showSearchDialog = false
                                 }
                             )
-                            Text(engine.label, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(start = 8.dp))
+                            Column(modifier = Modifier.padding(start = 8.dp)) {
+                                Text(engine.label, style = MaterialTheme.typography.bodyLarge)
+                                if (engine == SearchEngine.GOOGLE) {
+                                    Text(
+                                        "Default",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
                         }
                     }
                 }

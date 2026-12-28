@@ -1,5 +1,6 @@
 package com.example
 
+import com.example.agent.AgentLoopGuard
 import com.example.agent.AgentSafetyGuard
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -23,6 +24,8 @@ class AgentSafetyGuardTest {
     fun sensitiveFieldsAreBlocked() {
         assertTrue(AgentSafetyGuard.isSensitiveField(type = "password"))
         assertTrue(AgentSafetyGuard.isSensitiveField(type = "text", name = "otp_code"))
+        assertTrue(AgentSafetyGuard.isSensitiveField(type = "text", name = "pin_code"))
+        assertTrue(AgentSafetyGuard.isSensitiveField(type = "text", name = "cvv_num"))
         assertTrue(AgentSafetyGuard.isSensitiveField(type = "text", autocomplete = "one-time-code"))
         assertTrue(AgentSafetyGuard.isSensitiveField(type = "text", placeholder = "Enter credit card number"))
         assertTrue(AgentSafetyGuard.isSensitiveField(type = "text", ariaLabel = "CVV"))
@@ -71,5 +74,96 @@ class AgentSafetyGuardTest {
         assertFalse(AgentSafetyGuard.isSafeNavigationUrl("javascript:alert(1)"))
         assertFalse(AgentSafetyGuard.isSafeNavigationUrl("file:///etc/passwd"))
         assertFalse(AgentSafetyGuard.isSafeNavigationUrl("intent://foo"))
+    }
+
+    @Test
+    fun voiceGoalNormalizationStripsFillersAndWhitespace() {
+        assertEquals(
+            "open job circular page",
+            AgentSafetyGuard.normalizeVoiceGoal("  uh,  please   open job circular page. ")
+        )
+        assertEquals(
+            "পুলিশের চাকরির সার্কুলার খোলো",
+            AgentSafetyGuard.normalizeVoiceGoal("আচ্ছা একটু দয়া করে পুলিশের চাকরির সার্কুলার খোলো।")
+        )
+        assertEquals("", AgentSafetyGuard.normalizeVoiceGoal("   , ।  "))
+    }
+
+    @Test
+    fun verifyActionOutcomeDetectsChangesAndNoChange() {
+        val before = AgentSafetyGuard.DomFingerprint(
+            url = "https://example.com/form",
+            readyState = "complete",
+            elementCount = 12,
+            textLength = 400,
+            scrollY = 0,
+            scrollHeight = 1200
+        )
+        val same = before.copy()
+        assertFalse(AgentSafetyGuard.verifyActionOutcome("click", before, same).changed)
+        assertTrue(AgentSafetyGuard.verifyActionOutcome("click", before, before.copy(url = "https://example.com/next")).changed)
+        assertTrue(AgentSafetyGuard.verifyActionOutcome("scroll", before, before.copy(scrollY = 500)).changed)
+        assertFalse(AgentSafetyGuard.verifyActionOutcome("scroll", before, before.copy(scrollY = 2)).changed)
+        assertTrue(
+            AgentSafetyGuard.verifyActionOutcome(
+                action = "type",
+                before = before,
+                after = same,
+                beforeInputLen = 0,
+                afterInputLen = 9
+            ).changed
+        )
+        assertFalse(
+            AgentSafetyGuard.verifyActionOutcome(
+                action = "type",
+                before = before,
+                after = same,
+                beforeInputLen = -1,
+                afterInputLen = -1
+            ).changed
+        )
+    }
+
+    @Test
+    fun loopGuardWarnsAndStopsOnRepeatsOrNoChange() {
+        val guard = AgentLoopGuard(warnRepeats = 2, maxRepeats = 3, maxConsecutiveNoChange = 4)
+
+        val v1 = guard.record("click", targetId = 4, changed = true)
+        assertTrue(v1 is AgentLoopGuard.Verdict.Ok)
+
+        val v2 = guard.record("click", targetId = 4, changed = true)
+        assertTrue(v2 is AgentLoopGuard.Verdict.Warn)
+
+        val v3 = guard.record("click", targetId = 4, changed = true)
+        assertTrue(v3 is AgentLoopGuard.Verdict.Stop)
+
+        guard.reset()
+        assertTrue(guard.record("click", targetId = 1, changed = false) is AgentLoopGuard.Verdict.Ok)
+        assertTrue(guard.record("click", targetId = 2, changed = false) is AgentLoopGuard.Verdict.Ok)
+        assertTrue(guard.record("click", targetId = 3, changed = false) is AgentLoopGuard.Verdict.Warn)
+        // Progress resets consecutive no-change streak
+        assertTrue(guard.record("scroll", targetId = 0, direction = "down", changed = true) is AgentLoopGuard.Verdict.Ok)
+        assertTrue(guard.record("click", targetId = 5, changed = false) is AgentLoopGuard.Verdict.Ok)
+        assertTrue(guard.record("click", targetId = 6, changed = false) is AgentLoopGuard.Verdict.Ok)
+        assertTrue(guard.record("click", targetId = 7, changed = false) is AgentLoopGuard.Verdict.Warn)
+        assertTrue(guard.record("click", targetId = 8, changed = false) is AgentLoopGuard.Verdict.Stop)
+    }
+
+    @Test
+    fun expectedLabelGuardPreventsMisclicks() {
+        assertTrue(AgentSafetyGuard.matchesExpectedLabel("Next Step", "Next step"))
+        assertTrue(AgentSafetyGuard.matchesExpectedLabel("Next", "Go to Next Page"))
+        assertTrue(AgentSafetyGuard.matchesExpectedLabel("আবেদন করুন", "এখনই আবেদন করুন"))
+        assertFalse(AgentSafetyGuard.matchesExpectedLabel("জমা দিন", "বাতিল করুন"))
+        assertTrue(AgentSafetyGuard.matchesExpectedLabel("", "Anything"))
+        assertFalse(AgentSafetyGuard.matchesExpectedLabel("Next", "Delete Account"))
+        assertFalse(AgentSafetyGuard.matchesExpectedLabel("Search", "Cancel"))
+    }
+
+    @Test
+    fun snapshotFreshnessRejectsStaleIds() {
+        assertTrue(AgentSafetyGuard.isSnapshotFresh(expectedSnapshotId = 105L, currentSnapshotId = 105L))
+        assertFalse(AgentSafetyGuard.isSnapshotFresh(expectedSnapshotId = 104L, currentSnapshotId = 105L))
+        assertFalse(AgentSafetyGuard.isSnapshotFresh(expectedSnapshotId = 0L, currentSnapshotId = 0L))
     }
 }
