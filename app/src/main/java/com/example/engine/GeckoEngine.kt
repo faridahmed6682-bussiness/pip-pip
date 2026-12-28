@@ -6,7 +6,7 @@ import android.util.Base64
 import android.util.Log
 import com.example.data.BrowserSettings
 import com.example.data.FilteringMode
-import com.example.data.WebRtcPolicy
+import com.example.data.ThemeMode
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -57,6 +57,11 @@ object GeckoEngine {
             val runtimeSettings = GeckoRuntimeSettings.Builder()
                 .contentBlocking(buildContentBlocking(initialSettings))
                 .javaScriptEnabled(initialSettings.javaScriptEnabled)
+                .preferredColorScheme(toGeckoColorScheme(initialSettings.themeMode))
+                .globalPrivacyControlEnabled(initialSettings.doNotTrack)
+                .doubleTapZoomingEnabled(true)
+                .loginAutofillEnabled(true)
+                .lowMemoryDetection(true)
                 .consoleOutput(false)
                 .aboutConfigEnabled(false)
                 .automaticFontSizeAdjustment(true)
@@ -98,11 +103,14 @@ object GeckoEngine {
         val rt = runtime ?: return
         runCatching {
             rt.settings.javaScriptEnabled = settings.javaScriptEnabled
+            rt.settings.setPreferredColorScheme(toGeckoColorScheme(settings.themeMode))
+            rt.settings.setGlobalPrivacyControl(settings.doNotTrack)
             val cb = rt.settings.contentBlocking
             when (settings.filteringMode) {
                 FilteringMode.OFF -> {
                     cb.setAntiTracking(ContentBlocking.AntiTracking.NONE)
                     cb.setCookieBehavior(ContentBlocking.CookieBehavior.ACCEPT_ALL)
+                    cb.setEnhancedTrackingProtectionLevel(ContentBlocking.EtpLevel.NONE)
                 }
                 FilteringMode.BASIC -> {
                     cb.setAntiTracking(
@@ -113,6 +121,7 @@ object GeckoEngine {
                         if (settings.blockThirdPartyCookies) ContentBlocking.CookieBehavior.ACCEPT_NON_TRACKERS
                         else ContentBlocking.CookieBehavior.ACCEPT_ALL
                     )
+                    cb.setEnhancedTrackingProtectionLevel(ContentBlocking.EtpLevel.DEFAULT)
                 }
                 FilteringMode.OPTIMAL -> {
                     cb.setAntiTracking(ContentBlocking.AntiTracking.DEFAULT)
@@ -120,22 +129,40 @@ object GeckoEngine {
                         if (settings.blockThirdPartyCookies) ContentBlocking.CookieBehavior.ACCEPT_FIRST_PARTY_AND_ISOLATE_OTHERS
                         else ContentBlocking.CookieBehavior.ACCEPT_ALL
                     )
+                    cb.setEnhancedTrackingProtectionLevel(ContentBlocking.EtpLevel.DEFAULT)
                 }
                 FilteringMode.COMPLETE -> {
                     cb.setAntiTracking(ContentBlocking.AntiTracking.STRICT)
                     cb.setCookieBehavior(ContentBlocking.CookieBehavior.ACCEPT_NON_TRACKERS)
+                    cb.setEnhancedTrackingProtectionLevel(ContentBlocking.EtpLevel.STRICT)
                 }
             }
             cb.setSafeBrowsing(ContentBlocking.SafeBrowsing.DEFAULT)
-            // Keep WebRTC usable for Messenger/Meet/WhatsApp by default; only hint relay when strict
-            if (settings.webRtcPolicy == WebRtcPolicy.DISABLE_NON_PROXIED_UDP) {
-                cb.setEnhancedTrackingProtectionLevel(ContentBlocking.EtpLevel.STRICT)
-            } else {
-                cb.setEnhancedTrackingProtectionLevel(ContentBlocking.EtpLevel.DEFAULT)
-            }
         }.onFailure {
             Log.w(TAG, "Could not update runtime settings", it)
         }
+    }
+
+    fun applySiteTrackingProtection(
+        session: GeckoSession,
+        url: String,
+        settings: BrowserSettings,
+        blockerActiveForTab: Boolean = true
+    ) {
+        runCatching {
+            val enabled = BrowserCompatPolicy.isTrackingProtectionEnabled(
+                url = url,
+                settings = settings,
+                blockerActiveForTab = blockerActiveForTab
+            )
+            session.settings.useTrackingProtection = enabled
+        }
+    }
+
+    private fun toGeckoColorScheme(themeMode: ThemeMode): Int = when (themeMode) {
+        ThemeMode.DARK -> GeckoRuntimeSettings.COLOR_SCHEME_DARK
+        ThemeMode.LIGHT -> GeckoRuntimeSettings.COLOR_SCHEME_LIGHT
+        ThemeMode.SYSTEM -> GeckoRuntimeSettings.COLOR_SCHEME_SYSTEM
     }
 
     fun applyDesktopMode(session: GeckoSession, isDesktopSite: Boolean) {
@@ -262,11 +289,16 @@ object GeckoEngine {
         } else {
             ContentBlocking.CookieBehavior.ACCEPT_ALL
         }
+        val etpLevel = when (settings.filteringMode) {
+            FilteringMode.OFF -> ContentBlocking.EtpLevel.NONE
+            FilteringMode.COMPLETE -> ContentBlocking.EtpLevel.STRICT
+            else -> ContentBlocking.EtpLevel.DEFAULT
+        }
         return ContentBlocking.Settings.Builder()
             .antiTracking(antiTracking)
             .safeBrowsing(ContentBlocking.SafeBrowsing.DEFAULT)
             .cookieBehavior(cookieBehavior)
-            .enhancedTrackingProtectionLevel(ContentBlocking.EtpLevel.DEFAULT)
+            .enhancedTrackingProtectionLevel(etpLevel)
             .build()
     }
 

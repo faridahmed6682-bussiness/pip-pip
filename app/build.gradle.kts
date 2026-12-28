@@ -30,6 +30,10 @@ android {
         }
     }
 
+    androidResources {
+        localeFilters += listOf("en", "bn")
+    }
+
     signingConfigs {
         create("debugConfig") {
             storeFile = file("${rootDir}/debug.keystore")
@@ -50,7 +54,8 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -74,6 +79,10 @@ android {
     }
 
     packaging {
+        jniLibs {
+            // Compress large GeckoView native libs (e.g. libxul.so) inside the APK for a much smaller download
+            useLegacyPackaging = true
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }

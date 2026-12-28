@@ -553,6 +553,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun setFilteringMode(mode: FilteringMode) {
         updateSettings { it.copy(filteringMode = mode) }
+        val updatedSettings = _uiState.value.settings
+        _uiState.value.tabs.forEach { t ->
+            sessions[t.id]?.let { session ->
+                GeckoEngine.applySiteTrackingProtection(session, t.url, updatedSettings)
+            }
+        }
     }
 
     fun toggleBlockerForHost(host: String) {
@@ -560,7 +566,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val disabled = _uiState.value.settings.disabledHosts
         val next = if (disabled.contains(host)) disabled - host else disabled + host
         updateSettings { it.copy(disabledHosts = next) }
-        getActiveSession()?.reload()
+        val updatedSettings = _uiState.value.settings
+        val activeTab = _uiState.value.activeTab
+        getActiveSession()?.let { session ->
+            GeckoEngine.applySiteTrackingProtection(session, activeTab.url, updatedSettings)
+            session.reload()
+        }
     }
 
     fun setEnhancedDarkMode(enabled: Boolean) {

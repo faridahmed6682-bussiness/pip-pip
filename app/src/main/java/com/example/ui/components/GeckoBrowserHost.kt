@@ -1,12 +1,12 @@
 package com.example.ui.components
 
+import android.Manifest
 import android.app.Activity
-import android.app.DownloadManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.Environment
-import android.webkit.URLUtil
+import androidx.core.content.ContextCompat
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -52,6 +52,7 @@ import com.example.data.BrowserSettings
 import com.example.data.BrowserTab
 import com.example.data.InternalUrls
 import com.example.data.OfflineQueueItem
+import com.example.engine.BrowserCompatPolicy
 import com.example.engine.ContentBlocker
 import com.example.engine.GeckoEngine
 import kotlinx.coroutines.launch
@@ -154,7 +155,26 @@ fun GeckoBrowserHost(
     var pendingAndroidPermCallback by remember {
         mutableStateOf<GeckoSession.PermissionDelegate.Callback?>(null)
     }
+    var pendingMediaPerm by remember { mutableStateOf<PendingMediaPermission?>(null) }
+    var pendingMediaAwaitingAndroid by remember { mutableStateOf<PendingMediaPermission?>(null) }
+    var pendingAuthPrompt by remember { mutableStateOf<PendingAuthPrompt?>(null) }
+    var pendingDateTimePrompt by remember { mutableStateOf<PendingDateTimePrompt?>(null) }
     var attachedContext by remember { mutableStateOf<Context?>(null) }
+
+    val mediaPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val pending = pendingMediaAwaitingAndroid
+        pendingMediaAwaitingAndroid = null
+        if (pending != null) {
+            if (grants.values.all { it }) {
+                pendingMediaPerm = pending
+            } else {
+                pending.callback.reject()
+                onNotice("Camera or microphone permission denied.")
+            }
+        }
+    }
 
     val androidPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -210,6 +230,14 @@ fun GeckoBrowserHost(
             pendingFilePrompt = null
             pendingAndroidPermCallback?.reject()
             pendingAndroidPermCallback = null
+            pendingMediaPerm?.callback?.reject()
+            pendingMediaPerm = null
+            pendingMediaAwaitingAndroid?.callback?.reject()
+            pendingMediaAwaitingAndroid = null
+            pendingAuthPrompt?.let { it.result.complete(it.prompt.dismiss()) }
+            pendingAuthPrompt = null
+            pendingDateTimePrompt?.let { it.result.complete(it.prompt.dismiss()) }
+            pendingDateTimePrompt = null
             pendingPermDialog?.result?.complete(GeckoSession.PermissionDelegate.ContentPermission.VALUE_DENY)
             pendingPermDialog = null
             if (isFullScreen) {
@@ -246,6 +274,15 @@ fun GeckoBrowserHost(
             }
 
             override fun onProgressChange(session: GeckoSession, progress: Int) {
+                if (progress >= 25 && latestSettings.value.enhancedDarkMode) {
+                    scope.launch {
+                        GeckoEngine.sendBridgeCommand(
+                            session = session,
+                            cmd = "dark_mode",
+                            args = JSONObject().put("enabled", true)
+                        )
+                    }
+                }
                 onTabUpdated(
                     tab.id,
                     null,
@@ -266,6 +303,11 @@ fun GeckoBrowserHost(
                 hasUserGesture: Boolean
             ) {
                 if (!url.isNullOrBlank() && !InternalUrls.isInternal(url) && url != "about:blank") {
+                    GeckoEngine.applySiteTrackingProtection(
+                        session = session,
+                        url = url,
+                        settings = latestSettings.value
+                    )
                     onTabUpdated(tab.id, url, null, null, null, null, null)
                     onPageVisited(tab.id, latestTab.value.title, url)
                 }
@@ -318,11 +360,16 @@ fun GeckoBrowserHost(
             }
 
             override fun onNewSession(session: GeckoSession, uri: String): GeckoResult<GeckoSession> {
-                if (latestSettings.value.blockPopups) {
+                val allowed = BrowserCompatPolicy.shouldAllowNewSession(
+                    targetUri = uri,
+                    openerUri = latestTab.value.url,
+                    blockPopups = latestSettings.value.blockPopups
+                )
+                if (!allowed) {
                     onNotice("Blocked pop-up window")
                     return GeckoResult.fromValue(null)
                 }
-                // Real multi-tab GeckoSession preserving window.opener for OAuth, payments & target=_blank
+                // Real multi-tab GeckoSession preserving window.opener for Google Sign-In, OAuth, payments & target=_blank
                 val popupSession = onOpenPopupSession(latestTab.value.isIncognito)
                 return GeckoResult.fromValue(popupSession)
             }
@@ -357,32 +404,14 @@ fun GeckoBrowserHost(
             }
 
             override fun onExternalResponse(session: GeckoSession, response: WebResponse) {
-                val url = response.uri
-                if (url.startsWith("blob:") || url.startsWith("data:")) {
-                    onNotice("This download uses client-side blob storage — try Open in Chrome tab if it does not save.")
-                    return
-                }
-                val contentDisposition = response.headers["content-disposition"] ?: response.headers["Content-Disposition"] ?: ""
-                val mimeType = response.headers["content-type"] ?: response.headers["Content-Type"] ?: "application/octet-stream"
-                val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType.substringBefore(';').trim())
-                runCatching {
-                    val req = DownloadManager.Request(Uri.parse(url)).apply {
-                        setMimeType(mimeType.substringBefore(';').trim())
-                        setTitle(fileName)
-                        setDescription("Downloading via Pip Pip")
-                        setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                        setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
-                        val referer = response.headers["referer"] ?: latestTab.value.url
-                        if (referer.startsWith("http")) {
-                            addRequestHeader("Referer", referer)
-                        }
-                    }
-                    val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-                    val downloadId = dm.enqueue(req)
-                    onDownloadStarted(downloadId, fileName, url, mimeType.substringBefore(';').trim())
-                }.onFailure {
-                    onNotice("Download failed: ${it.message ?: "error"}")
-                }
+                enqueueSmartDownload(
+                    context = context,
+                    scope = scope,
+                    response = response,
+                    refererFallback = latestTab.value.url,
+                    onDownloadStarted = onDownloadStarted,
+                    onNotice = onNotice
+                )
             }
 
             override fun onCrash(session: GeckoSession) {
@@ -450,6 +479,48 @@ fun GeckoBrowserHost(
                 pendingPermDialog?.result?.complete(GeckoSession.PermissionDelegate.ContentPermission.VALUE_DENY)
                 pendingPermDialog = PendingContentPermission(uri = host, label = label, result = result)
                 return result
+            }
+
+            override fun onMediaPermissionRequest(
+                session: GeckoSession,
+                uri: String,
+                video: Array<out GeckoSession.PermissionDelegate.MediaSource>?,
+                audio: Array<out GeckoSession.PermissionDelegate.MediaSource>?,
+                callback: GeckoSession.PermissionDelegate.MediaCallback
+            ) {
+                val chosenVideo = video?.firstOrNull()
+                val chosenAudio = audio?.firstOrNull()
+                if (chosenVideo == null && chosenAudio == null) {
+                    callback.reject()
+                    return
+                }
+                val host = ContentBlocker.extractHost(uri).ifBlank { uri }
+                val pending = PendingMediaPermission(
+                    host = host,
+                    video = chosenVideo,
+                    audio = chosenAudio,
+                    callback = callback
+                )
+                val needed = buildList {
+                    if (chosenVideo != null &&
+                        ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        add(Manifest.permission.CAMERA)
+                    }
+                    if (chosenAudio != null &&
+                        ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        add(Manifest.permission.RECORD_AUDIO)
+                    }
+                }
+                if (needed.isNotEmpty()) {
+                    pendingMediaAwaitingAndroid?.callback?.reject()
+                    pendingMediaAwaitingAndroid = pending
+                    mediaPermLauncher.launch(needed.toTypedArray())
+                } else {
+                    pendingMediaPerm?.callback?.reject()
+                    pendingMediaPerm = pending
+                }
             }
         }
 
@@ -550,6 +621,58 @@ fun GeckoBrowserHost(
                     prompt = prompt
                 )
                 return result
+            }
+
+            override fun onAuthPrompt(
+                session: GeckoSession,
+                prompt: GeckoSession.PromptDelegate.AuthPrompt
+            ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> {
+                val result = GeckoResult<GeckoSession.PromptDelegate.PromptResponse>()
+                val options = prompt.authOptions
+                val passwordOnly = (options.flags and GeckoSession.PromptDelegate.AuthPrompt.AuthOptions.Flags.ONLY_PASSWORD) != 0
+                pendingAuthPrompt?.let { it.result.complete(it.prompt.dismiss()) }
+                pendingAuthPrompt = PendingAuthPrompt(
+                    title = prompt.title.orEmpty(),
+                    message = prompt.message.orEmpty().ifBlank { options.uri.orEmpty() },
+                    passwordOnly = passwordOnly,
+                    initialUser = options.username.orEmpty(),
+                    result = result,
+                    prompt = prompt
+                )
+                return result
+            }
+
+            override fun onDateTimePrompt(
+                session: GeckoSession,
+                prompt: GeckoSession.PromptDelegate.DateTimePrompt
+            ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> {
+                val result = GeckoResult<GeckoSession.PromptDelegate.PromptResponse>()
+                pendingDateTimePrompt?.let { it.result.complete(it.prompt.dismiss()) }
+                pendingDateTimePrompt = PendingDateTimePrompt(
+                    type = prompt.type,
+                    title = prompt.title.orEmpty(),
+                    defaultValue = prompt.defaultValue.orEmpty(),
+                    result = result,
+                    prompt = prompt
+                )
+                return result
+            }
+
+            override fun onPopupPrompt(
+                session: GeckoSession,
+                prompt: GeckoSession.PromptDelegate.PopupPrompt
+            ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> {
+                val allowed = BrowserCompatPolicy.shouldAllowNewSession(
+                    targetUri = prompt.targetUri.orEmpty(),
+                    openerUri = latestTab.value.url,
+                    blockPopups = latestSettings.value.blockPopups
+                )
+                return if (allowed) {
+                    GeckoResult.fromValue(prompt.confirm(AllowOrDeny.ALLOW))
+                } else {
+                    onNotice("Blocked pop-up window")
+                    GeckoResult.fromValue(prompt.confirm(AllowOrDeny.DENY))
+                }
             }
         }
 
@@ -710,6 +833,53 @@ fun GeckoBrowserHost(
                     perm.result.complete(GeckoSession.PermissionDelegate.ContentPermission.VALUE_DENY)
                     pendingPermDialog = null
                 }) { Text("Deny") }
+            }
+        )
+    }
+
+    pendingMediaPerm?.let { media ->
+        GeckoMediaPermissionDialog(
+            pending = media,
+            onAllow = {
+                media.callback.grant(media.video, media.audio)
+                pendingMediaPerm = null
+            },
+            onDeny = {
+                media.callback.reject()
+                pendingMediaPerm = null
+            }
+        )
+    }
+
+    pendingAuthPrompt?.let { auth ->
+        GeckoAuthPromptDialog(
+            pending = auth,
+            onDismiss = {
+                auth.result.complete(auth.prompt.dismiss())
+                pendingAuthPrompt = null
+            },
+            onSubmit = { user, pass ->
+                val resp = if (auth.passwordOnly) {
+                    auth.prompt.confirm(pass)
+                } else {
+                    auth.prompt.confirm(user, pass)
+                }
+                auth.result.complete(resp)
+                pendingAuthPrompt = null
+            }
+        )
+    }
+
+    pendingDateTimePrompt?.let { dt ->
+        GeckoDateTimePromptDialog(
+            pending = dt,
+            onDismiss = {
+                dt.result.complete(dt.prompt.dismiss())
+                pendingDateTimePrompt = null
+            },
+            onConfirm = { formatted ->
+                dt.result.complete(dt.prompt.confirm(formatted))
+                pendingDateTimePrompt = null
             }
         )
     }
