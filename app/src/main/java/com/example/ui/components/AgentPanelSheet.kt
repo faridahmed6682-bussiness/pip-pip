@@ -5,39 +5,61 @@ import android.content.Intent
 import android.speech.RecognizerIntent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Article
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
-import androidx.compose.material.icons.filled.Article
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DocumentScanner
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PanTool
@@ -47,35 +69,42 @@ import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Tab
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.Warning
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.agent.AgentExecutionMode
@@ -103,13 +132,14 @@ data class PendingAgentApproval(
     val reason: String
 )
 
+private enum class AgentSheetDetent { MINIMIZED, COMPACT, EXPANDED }
+
 /**
- * Built-in MV3 Pip Pip Agent panel.
- * - Zero user-facing API key or server URL inputs.
- * - Hard 25-step counter & progress bar.
- * - Stop button is ALWAYS visible in the header.
- * - Dedicated Approval Card before pay / send / delete actions.
- * - Dedicated CAPTCHA human hand-over banner.
+ * Professional collapsible Pip Pip Agent floating sheet.
+ * Supports 3 smooth detents:
+ *  - MINIMIZED: floating dock bar keeping ~85% of the live webpage visible, with input + voice + send always reachable.
+ *  - COMPACT: balanced split showing webpage above and chat/controls below (default).
+ *  - EXPANDED: tall reader view for multi-source research comparisons & citations.
  */
 @Composable
 fun AgentPanelOverlay(
@@ -142,6 +172,10 @@ fun AgentPanelOverlay(
     var inputText by remember { mutableStateOf("") }
     var voiceLocale by remember { mutableStateOf("bn-BD") }
     var voiceNotice by remember { mutableStateOf<String?>(null) }
+    var detent by remember { mutableStateOf(AgentSheetDetent.COMPACT) }
+    var inputFocused by remember { mutableStateOf(false) }
+    var dragAccumulator by remember { mutableFloatStateOf(0f) }
+
     val voicePrompt = stringResource(R.string.agent_voice_prompt)
     val voiceUnavailable = stringResource(R.string.agent_voice_unavailable)
     val listState = rememberLazyListState()
@@ -162,595 +196,1113 @@ fun AgentPanelOverlay(
         }
     }
 
-    LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) {
+    // Automatically resurface from minimized if a safety approval or CAPTCHA requires user action
+    LaunchedEffect(captchaHandover, pendingApproval) {
+        if ((captchaHandover || pendingApproval != null) && detent == AgentSheetDetent.MINIMIZED) {
+            detent = AgentSheetDetent.COMPACT
+        }
+    }
+
+    LaunchedEffect(messages.size, detent) {
+        if (messages.isNotEmpty() && detent != AgentSheetDetent.MINIMIZED) {
             listState.animateScrollToItem(messages.lastIndex)
         }
     }
 
-    Surface(
+    val pulseTransition = rememberInfiniteTransition(label = "agent_pulse")
+    val pulseAlpha by pulseTransition.animateFloat(
+        initialValue = 0.45f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(750), RepeatMode.Reverse),
+        label = "pulse_alpha"
+    )
+
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
-            .heightIn(min = 260.dp, max = 440.dp)
-            .testTag("agent_panel_sheet"),
-        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
-        color = MaterialTheme.colorScheme.surface,
-        tonalElevation = 8.dp,
-        shadowElevation = 12.dp,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+            .padding(horizontal = if (detent == AgentSheetDetent.MINIMIZED) 10.dp else 0.dp)
+            .padding(bottom = if (detent == AgentSheetDetent.MINIMIZED) 8.dp else 4.dp),
+        contentAlignment = Alignment.BottomCenter
     ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
-            // Header with ALWAYS-VISIBLE Stop button & step counter (max 25)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.surfaceContainer)
-                    .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    imageVector = Icons.Default.AutoAwesome,
-                    contentDescription = null,
-                    tint = if (isRunning) SafeGreen else MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = stringResource(R.string.agent_title),
-                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
-                    )
-                    Text(
-                        text = "Step $currentStep / ${AgentSafetyGuard.MAX_AGENT_STEPS} • MV3",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+        val compactTargetHeight = (maxHeight * 0.44f).coerceIn(270.dp, 340.dp)
+        val expandedTargetHeight = (maxHeight * 0.78f).coerceIn(380.dp, 580.dp)
+        val bodyHeight by animateDpAsState(
+            targetValue = when (detent) {
+                AgentSheetDetent.MINIMIZED -> 0.dp
+                AgentSheetDetent.COMPACT -> compactTargetHeight
+                AgentSheetDetent.EXPANDED -> expandedTargetHeight
+            },
+            animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+            label = "agent_body_height"
+        )
 
-                // Always-visible Stop button
-                Button(
-                    onClick = onStop,
-                    shape = RoundedCornerShape(18.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = ShieldRed,
-                        contentColor = Color.White
-                    ),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    modifier = Modifier.testTag("agent_stop_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Stop,
-                        contentDescription = stringResource(R.string.cd_stop_agent),
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text(stringResource(R.string.agent_stop), style = MaterialTheme.typography.labelLarge)
-                }
+        val borderBrush = Brush.horizontalGradient(
+            colors = listOf(
+                MaterialTheme.colorScheme.primary.copy(alpha = if (isRunning) 0.75f else 0.40f),
+                MaterialTheme.colorScheme.secondary.copy(alpha = if (isRunning) 0.65f else 0.25f),
+                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.70f)
+            )
+        )
+        val shape = if (detent == AgentSheetDetent.MINIMIZED) {
+            RoundedCornerShape(24.dp)
+        } else {
+            RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+        }
 
-                IconButton(onClick = onOpenKeys, modifier = Modifier.testTag("agent_keys_button")) {
-                    Icon(Icons.Default.Key, contentDescription = "Configure AI provider keys")
-                }
-
-                IconButton(onClick = onClose, modifier = Modifier.testTag("agent_close_button")) {
-                    Icon(Icons.Default.Close, contentDescription = "Close panel")
-                }
-            }
-
-            if (isRunning) {
-                LinearProgressIndicator(
-                    progress = { (currentStep.toFloat() / AgentSafetyGuard.MAX_AGENT_STEPS).coerceIn(0.05f, 1f) },
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 620.dp)
+                .testTag("agent_panel_sheet"),
+            shape = shape,
+            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.97f),
+            tonalElevation = 10.dp,
+            shadowElevation = 16.dp,
+            border = BorderStroke(1.dp, borderBrush)
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                // Sleek drag handle + tap-to-cycle detent
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(2.5.dp),
-                    color = SafeGreen
-                )
-            }
-
-            // Hayate durable task checkpoint resume banner
-            if (!isRunning && !captchaHandover && pendingApproval == null && resumableCheckpoint != null) {
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 6.dp)
-                        .testTag("agent_resume_banner"),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.History,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(18.dp)
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(
+                                    MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.85f),
+                                    MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.40f)
+                                )
+                            )
                         )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Saved task • Step ${resumableCheckpoint.currentStep}/${resumableCheckpoint.maxSteps}",
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = MaterialTheme.colorScheme.primary
+                        .pointerInput(detent) {
+                            detectVerticalDragGestures(
+                                onDragStart = { dragAccumulator = 0f },
+                                onVerticalDrag = { _, dragAmount -> dragAccumulator += dragAmount },
+                                onDragEnd = {
+                                    if (dragAccumulator > 36f) {
+                                        detent = when (detent) {
+                                            AgentSheetDetent.EXPANDED -> AgentSheetDetent.COMPACT
+                                            AgentSheetDetent.COMPACT -> AgentSheetDetent.MINIMIZED
+                                            AgentSheetDetent.MINIMIZED -> AgentSheetDetent.MINIMIZED
+                                        }
+                                    } else if (dragAccumulator < -36f) {
+                                        detent = when (detent) {
+                                            AgentSheetDetent.MINIMIZED -> AgentSheetDetent.COMPACT
+                                            AgentSheetDetent.COMPACT -> AgentSheetDetent.EXPANDED
+                                            AgentSheetDetent.EXPANDED -> AgentSheetDetent.EXPANDED
+                                        }
+                                    }
+                                    dragAccumulator = 0f
+                                }
                             )
-                            Text(
-                                text = resumableCheckpoint.goal,
-                                style = MaterialTheme.typography.bodySmall,
-                                maxLines = 1,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer
-                            )
                         }
-                        Button(
-                            onClick = onResumeSavedTask,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            modifier = Modifier.testTag("agent_resume_saved_button")
-                        ) {
-                            Text("Resume", style = MaterialTheme.typography.labelMedium)
+                        .clickable {
+                            detent = when (detent) {
+                                AgentSheetDetent.MINIMIZED -> AgentSheetDetent.COMPACT
+                                AgentSheetDetent.COMPACT -> AgentSheetDetent.EXPANDED
+                                AgentSheetDetent.EXPANDED -> AgentSheetDetent.MINIMIZED
+                            }
                         }
-                        IconButton(
-                            onClick = onDismissSavedTask,
-                            modifier = Modifier.testTag("agent_dismiss_saved_button")
-                        ) {
-                            Icon(Icons.Default.Close, contentDescription = "Dismiss saved task", modifier = Modifier.size(18.dp))
-                        }
-                    }
+                        .padding(top = 8.dp, bottom = 4.dp)
+                        .testTag("agent_drag_handle"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(38.dp)
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f))
+                    )
                 }
-            }
 
-            // Nanobrowser Planner checklist strip
-            if (planSteps.isNotEmpty()) {
+                // Refined Header Bar
+                val statusSubtitle = when {
+                    isRunning && bgAgentTabs.isNotEmpty() -> {
+                        val done = bgAgentTabs.count { it.status == BgAgentTabProgress.Status.DONE }
+                        "Multi-Tab $done/${bgAgentTabs.size} • Running"
+                    }
+                    isRunning -> "Step $currentStep/${AgentSafetyGuard.MAX_AGENT_STEPS} • Running"
+                    detent == AgentSheetDetent.MINIMIZED && messages.isNotEmpty() -> {
+                        messages.last().text.replace('\n', ' ').take(46)
+                    }
+                    else -> "Ready • ${selectedMode.label}"
+                }
+
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 12.dp, vertical = 6.dp)
-                        .testTag("agent_plan_strip"),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        .padding(start = 14.dp, end = 4.dp, bottom = 2.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    planSteps.forEach { step ->
-                        val tint = when (step.status) {
-                            AgentPlanStep.Status.DONE -> SafeGreen
-                            AgentPlanStep.Status.ACTIVE -> MaterialTheme.colorScheme.primary
-                            else -> MaterialTheme.colorScheme.onSurfaceVariant
-                        }
-                        val icon = when (step.status) {
-                            AgentPlanStep.Status.DONE -> Icons.Default.CheckCircle
-                            else -> Icons.Default.RadioButtonUnchecked
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (step.status == AgentPlanStep.Status.ACTIVE) {
-                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
-                            } else {
-                                MaterialTheme.colorScheme.surfaceContainer
+                    // Glowing emblem badge
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(CircleShape)
+                            .background(
+                                Brush.linearGradient(
+                                    listOf(
+                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.24f),
+                                        MaterialTheme.colorScheme.secondary.copy(alpha = 0.24f)
+                                    )
+                                )
+                            )
+                            .border(
+                                1.dp,
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
+                                CircleShape
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.AutoAwesome,
+                            contentDescription = null,
+                            tint = if (isRunning) SafeGreen else MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .size(16.dp)
+                                .alpha(if (isRunning) pulseAlpha else 1f)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable {
+                                detent = if (detent == AgentSheetDetent.MINIMIZED) {
+                                    AgentSheetDetent.COMPACT
+                                } else {
+                                    AgentSheetDetent.MINIMIZED
+                                }
                             }
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = stringResource(R.string.agent_title),
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (isRunning) {
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(SafeGreen.copy(alpha = pulseAlpha))
+                                )
+                            }
+                        }
+                        Text(
+                            text = statusSubtitle,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isRunning) SafeGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    // Show prominent compact Stop button ONLY when running/paused on gate
+                    if (isRunning || captchaHandover || pendingApproval != null) {
+                        Surface(
+                            onClick = onStop,
+                            shape = RoundedCornerShape(16.dp),
+                            color = ShieldRed.copy(alpha = 0.92f),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .padding(horizontal = 2.dp)
+                                .testTag("agent_stop_button")
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(13.dp))
+                                Icon(
+                                    imageVector = Icons.Default.Stop,
+                                    contentDescription = stringResource(R.string.cd_stop_agent),
+                                    tint = Color.White,
+                                    modifier = Modifier.size(14.dp)
+                                )
                                 Text(
-                                    text = "${step.index + 1}. ${step.title}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = tint,
-                                    maxLines = 1
+                                    text = stringResource(R.string.agent_stop),
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = Color.White
                                 )
                             }
                         }
-                    }
-                }
-            }
-
-            // CAPTCHA Hand-over banner
-            if (captchaHandover) {
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
-                        .testTag("agent_captcha_banner"),
-                    colors = CardDefaults.cardColors(containerColor = WarningAmber.copy(alpha = 0.16f)),
-                    border = BorderStroke(1.dp, WarningAmber)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.PanTool, contentDescription = null, tint = WarningAmber, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "CAPTCHA detected — handed over to you",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = WarningAmber
+                    } else if (detent != AgentSheetDetent.MINIMIZED) {
+                        IconButton(
+                            onClick = onOpenKeys,
+                            modifier = Modifier.testTag("agent_keys_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Key,
+                                contentDescription = "Configure AI provider keys",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(19.dp)
                             )
                         }
-                        Text(
-                            text = "Pip Pip Agent paused automatically. Solve the verification challenge directly on the page, then tap Resume.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(onClick = onResumeAfterCaptcha, modifier = Modifier.testTag("agent_captcha_resume")) {
-                                Text("Resume")
-                            }
-                            OutlinedButton(onClick = onStop) {
-                                Text("Stop")
-                            }
-                        }
                     }
-                }
-            }
 
-            // Approval Card before pay / send / delete
-            if (pendingApproval != null) {
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
-                        .testTag("agent_approval_card"),
-                    colors = CardDefaults.cardColors(containerColor = ShieldRed.copy(alpha = 0.14f)),
-                    border = BorderStroke(1.5.dp, ShieldRed)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    // Minimize / Expand toggle
+                    IconButton(
+                        onClick = {
+                            detent = when (detent) {
+                                AgentSheetDetent.MINIMIZED -> AgentSheetDetent.COMPACT
+                                AgentSheetDetent.COMPACT -> AgentSheetDetent.MINIMIZED
+                                AgentSheetDetent.EXPANDED -> AgentSheetDetent.MINIMIZED
+                            }
+                        },
+                        modifier = Modifier.testTag("agent_minimize_button")
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.Warning, contentDescription = null, tint = ShieldRed, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Approval required: ${pendingApproval.category.label}",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.error
-                            )
-                        }
-                        Text(
-                            text = "${pendingApproval.reason}\nAction: ${pendingApproval.action} -> \"${pendingApproval.targetLabel}\"",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurface
+                        Icon(
+                            imageVector = if (detent == AgentSheetDetent.MINIMIZED) {
+                                Icons.Default.KeyboardArrowUp
+                            } else {
+                                Icons.Default.KeyboardArrowDown
+                            },
+                            contentDescription = if (detent == AgentSheetDetent.MINIMIZED) {
+                                "Expand agent panel"
+                            } else {
+                                "Minimize agent panel"
+                            },
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(22.dp)
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                onClick = onApprovePending,
-                                colors = ButtonDefaults.buttonColors(containerColor = ShieldRed, contentColor = Color.White),
-                                modifier = Modifier.testTag("agent_approve_button")
-                            ) {
-                                Text("Approve once")
-                            }
-                            OutlinedButton(
-                                onClick = onDenyPending,
-                                modifier = Modifier.testTag("agent_deny_button")
-                            ) {
-                                Text("Cancel")
-                            }
-                        }
+                    }
+
+                    IconButton(
+                        onClick = onClose,
+                        modifier = Modifier.testTag("agent_close_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Close panel",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(19.dp)
+                        )
                     }
                 }
-            }
 
-            // Mode selector strip: Auto | Chat Research (0 tabs) | Multi-Tab (<=3) | Navigate
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp, vertical = 2.dp)
-                    .testTag("agent_mode_strip"),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                AgentExecutionMode.entries.forEach { mode ->
-                    val label = when (mode) {
-                        AgentExecutionMode.AUTO -> "Auto"
-                        AgentExecutionMode.CHAT_RESEARCH -> "Chat Research (0 tabs)"
-                        AgentExecutionMode.MULTI_TAB -> "Multi-Tab (≤${AgentResearchLogic.MAX_BG_AGENT_TABS})"
-                        AgentExecutionMode.NAVIGATE -> "Navigate"
-                    }
-                    FilterChip(
-                        selected = selectedMode == mode,
-                        onClick = { onSelectMode(mode) },
-                        enabled = !isRunning,
-                        label = { Text(label, style = MaterialTheme.typography.labelSmall) },
-                        modifier = Modifier.testTag("agent_mode_${mode.name.lowercase()}")
+                if (isRunning) {
+                    LinearProgressIndicator(
+                        progress = {
+                            (currentStep.toFloat() / AgentSafetyGuard.MAX_AGENT_STEPS).coerceIn(0.08f, 1f)
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(2.dp),
+                        color = SafeGreen,
+                        trackColor = MaterialTheme.colorScheme.surfaceContainerHigh
                     )
                 }
-            }
 
-            // Live parallel background tabs progress strip (RAM capped at <=3)
-            if (bgAgentTabs.isNotEmpty()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(MaterialTheme.colorScheme.surfaceContainerLowest)
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 12.dp, vertical = 6.dp)
-                        .testTag("agent_bg_tabs_strip"),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                // Expandable body (completely collapsed in MINIMIZED so the webpage stays ~85% visible!)
+                AnimatedVisibility(
+                    visible = detent != AgentSheetDetent.MINIMIZED,
+                    enter = expandVertically(spring(stiffness = Spring.StiffnessMediumLow)) + fadeIn(),
+                    exit = shrinkVertically(spring(stiffness = Spring.StiffnessMedium)) + fadeOut()
                 ) {
-                    bgAgentTabs.forEach { tab ->
-                        val isBusy = tab.status == BgAgentTabProgress.Status.LOADING ||
-                            tab.status == BgAgentTabProgress.Status.EXTRACTING
-                        val tint = when (tab.status) {
-                            BgAgentTabProgress.Status.DONE -> SafeGreen
-                            BgAgentTabProgress.Status.FAILED -> ShieldRed
-                            else -> MaterialTheme.colorScheme.primary
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            border = BorderStroke(0.5.dp, tint.copy(alpha = 0.5f))
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
-                            ) {
-                                if (isBusy) {
-                                    CircularProgressIndicator(
-                                        strokeWidth = 1.5.dp,
-                                        color = tint,
-                                        modifier = Modifier.size(12.dp)
-                                    )
-                                } else {
-                                    Icon(
-                                        imageVector = if (tab.status == BgAgentTabProgress.Status.DONE) Icons.Default.CheckCircle else Icons.Default.Tab,
-                                        contentDescription = null,
-                                        tint = tint,
-                                        modifier = Modifier.size(12.dp)
-                                    )
-                                }
-                                Text(
-                                    text = "${tab.title.take(18)} • ${tab.status.name.lowercase()}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = tint,
-                                    maxLines = 1
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Quick safe browser tools strip (local DOM snapshot + scroll + voice language toggle)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                AssistChip(
-                    onClick = onQuickSnapshot,
-                    label = { Text("DOM Snapshot") },
-                    leadingIcon = { Icon(Icons.Default.DocumentScanner, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                    modifier = Modifier.testTag("agent_snapshot_chip")
-                )
-                AssistChip(
-                    onClick = onQuickReadPage,
-                    label = { Text("Read Page") },
-                    leadingIcon = { Icon(Icons.Default.Article, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                    modifier = Modifier.testTag("agent_read_page_chip")
-                )
-                AssistChip(
-                    onClick = { onQuickScroll("up") },
-                    label = { Text("Up") },
-                    leadingIcon = { Icon(Icons.Default.ArrowUpward, contentDescription = null, modifier = Modifier.size(15.dp)) }
-                )
-                AssistChip(
-                    onClick = { onQuickScroll("down") },
-                    label = { Text("Down") },
-                    leadingIcon = { Icon(Icons.Default.ArrowDownward, contentDescription = null, modifier = Modifier.size(15.dp)) }
-                )
-                AssistChip(
-                    onClick = {
-                        voiceLocale = if (voiceLocale == "bn-BD") "en-US" else "bn-BD"
-                        voiceNotice = null
-                    },
-                    label = {
-                        Text(
-                            if (voiceLocale == "bn-BD") {
-                                stringResource(R.string.agent_voice_lang_bn)
-                            } else {
-                                stringResource(R.string.agent_voice_lang_en)
-                            }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(bodyHeight)
+                    ) {
+                        // Segmented mode selector (sleek & compact)
+                        AgentModeSegmentedBar(
+                            selectedMode = selectedMode,
+                            enabled = !isRunning,
+                            onSelectMode = onSelectMode
                         )
-                    },
-                    leadingIcon = { Icon(Icons.Default.Translate, contentDescription = null, modifier = Modifier.size(15.dp)) },
-                    modifier = Modifier.testTag("agent_voice_lang_chip")
-                )
-            }
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        // Quick tools strip
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 12.dp, vertical = 2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CompactToolPill(
+                                label = "DOM",
+                                icon = Icons.Default.DocumentScanner,
+                                onClick = onQuickSnapshot,
+                                testTag = "agent_snapshot_chip"
+                            )
+                            CompactToolPill(
+                                label = "Read",
+                                icon = Icons.AutoMirrored.Filled.Article,
+                                onClick = onQuickReadPage,
+                                testTag = "agent_read_page_chip"
+                            )
+                            CompactToolPill(
+                                label = "Up",
+                                icon = Icons.Default.ArrowUpward,
+                                onClick = { onQuickScroll("up") }
+                            )
+                            CompactToolPill(
+                                label = "Down",
+                                icon = Icons.Default.ArrowDownward,
+                                onClick = { onQuickScroll("down") }
+                            )
+                            CompactToolPill(
+                                label = if (voiceLocale == "bn-BD") {
+                                    stringResource(R.string.agent_voice_lang_bn)
+                                } else {
+                                    stringResource(R.string.agent_voice_lang_en)
+                                },
+                                icon = Icons.Default.Translate,
+                                onClick = {
+                                    voiceLocale = if (voiceLocale == "bn-BD") "en-US" else "bn-BD"
+                                    voiceNotice = null
+                                },
+                                testTag = "agent_voice_lang_chip"
+                            )
+                            CompactToolPill(
+                                label = if (detent == AgentSheetDetent.EXPANDED) "Compact" else "Tall",
+                                icon = if (detent == AgentSheetDetent.EXPANDED) {
+                                    Icons.Default.KeyboardArrowDown
+                                } else {
+                                    Icons.Default.KeyboardArrowUp
+                                },
+                                onClick = {
+                                    detent = if (detent == AgentSheetDetent.EXPANDED) {
+                                        AgentSheetDetent.COMPACT
+                                    } else {
+                                        AgentSheetDetent.EXPANDED
+                                    }
+                                },
+                                testTag = "agent_resize_chip"
+                            )
+                        }
 
-            // Chat history
-            LazyColumn(
-                state = listState,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                contentPadding = PaddingValues(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                if (messages.isEmpty()) {
-                    item {
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainer,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.Top) {
-                                Icon(Icons.Default.Security, contentDescription = null, tint = SafeGreen, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = "Built-in MV3 Agent ready. Passwords, OTPs, and card fields are never read or typed. CAPTCHAs pause for you, and pay/send/delete actions always show an approval card. Tap the key icon above to manage encrypted Gemini, Groq & OpenRouter keys with auto fallback.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
-                } else {
-                    items(messages, key = { it.id }) { msg ->
-                        val isUser = msg.role == "user"
-                        val bg = when (msg.role) {
-                            "user" -> MaterialTheme.colorScheme.primaryContainer
-                            "safety" -> WarningAmber.copy(alpha = 0.16f)
-                            "system" -> MaterialTheme.colorScheme.surfaceContainerHigh
-                            else -> MaterialTheme.colorScheme.surfaceContainer
-                        }
-                        Box(
-                            modifier = Modifier.fillMaxWidth(),
-                            contentAlignment = if (isUser) Alignment.CenterEnd else Alignment.CenterStart
-                        ) {
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = bg
+                        // Hayate durable task checkpoint resume banner
+                        if (!isRunning && !captchaHandover && pendingApproval == null && resumableCheckpoint != null) {
+                            Card(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                                    .testTag("agent_resume_banner"),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                             ) {
-                                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                                    if (msg.badge.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(Icons.Default.History, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = msg.badge,
+                                            text = "Saved • Step ${resumableCheckpoint.currentStep}/${resumableCheckpoint.maxSteps}",
                                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                                             color = MaterialTheme.colorScheme.primary
                                         )
+                                        Text(
+                                            text = resumableCheckpoint.goal,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                                        )
+                                    }
+                                    Button(
+                                        onClick = onResumeSavedTask,
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        modifier = Modifier.testTag("agent_resume_saved_button")
+                                    ) {
+                                        Text("Resume", style = MaterialTheme.typography.labelMedium)
+                                    }
+                                    IconButton(
+                                        onClick = onDismissSavedTask,
+                                        modifier = Modifier.testTag("agent_dismiss_saved_button")
+                                    ) {
+                                        Icon(Icons.Default.Close, contentDescription = "Dismiss saved task", modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                            }
+                        }
+
+                        // Nanobrowser Planner checklist strip
+                        if (planSteps.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(horizontal = 12.dp, vertical = 3.dp)
+                                    .testTag("agent_plan_strip"),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                planSteps.forEach { step ->
+                                    val tint = when (step.status) {
+                                        AgentPlanStep.Status.DONE -> SafeGreen
+                                        AgentPlanStep.Status.ACTIVE -> MaterialTheme.colorScheme.primary
+                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = if (step.status == AgentPlanStep.Status.ACTIVE) {
+                                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                                        } else {
+                                            MaterialTheme.colorScheme.surfaceContainer
+                                        }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = if (step.status == AgentPlanStep.Status.DONE) {
+                                                    Icons.Default.CheckCircle
+                                                } else {
+                                                    Icons.Default.RadioButtonUnchecked
+                                                },
+                                                contentDescription = null,
+                                                tint = tint,
+                                                modifier = Modifier.size(12.dp)
+                                            )
+                                            Text(
+                                                text = "${step.index + 1}. ${step.title}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = tint,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Live parallel background tabs progress strip (RAM capped <=3)
+                        if (bgAgentTabs.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(horizontal = 12.dp, vertical = 3.dp)
+                                    .testTag("agent_bg_tabs_strip"),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                bgAgentTabs.forEach { tab ->
+                                    val isBusy = tab.status == BgAgentTabProgress.Status.LOADING ||
+                                        tab.status == BgAgentTabProgress.Status.EXTRACTING
+                                    val tint = when (tab.status) {
+                                        BgAgentTabProgress.Status.DONE -> SafeGreen
+                                        BgAgentTabProgress.Status.FAILED -> ShieldRed
+                                        else -> MaterialTheme.colorScheme.primary
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        border = BorderStroke(0.5.dp, tint.copy(alpha = 0.55f))
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            if (isBusy) {
+                                                CircularProgressIndicator(
+                                                    strokeWidth = 1.5.dp,
+                                                    color = tint,
+                                                    modifier = Modifier.size(11.dp)
+                                                )
+                                            } else {
+                                                Icon(
+                                                    imageVector = if (tab.status == BgAgentTabProgress.Status.DONE) {
+                                                        Icons.Default.CheckCircle
+                                                    } else {
+                                                        Icons.Default.Tab
+                                                    },
+                                                    contentDescription = null,
+                                                    tint = tint,
+                                                    modifier = Modifier.size(11.dp)
+                                                )
+                                            }
+                                            Text(
+                                                text = "${tab.title.take(18)} • ${tab.status.name.lowercase()}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = tint,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // CAPTCHA Hand-over banner
+                        if (captchaHandover) {
+                            Card(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                                    .testTag("agent_captcha_banner"),
+                                colors = CardDefaults.cardColors(containerColor = WarningAmber.copy(alpha = 0.14f)),
+                                border = BorderStroke(1.dp, WarningAmber)
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(Icons.Default.PanTool, contentDescription = null, tint = WarningAmber, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = "CAPTCHA detected — handed over to you",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = WarningAmber
+                                        )
                                     }
                                     Text(
-                                        text = msg.text,
+                                        text = "Solve the verification challenge on the page, then tap Resume.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurface
                                     )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Button(onClick = onResumeAfterCaptcha, modifier = Modifier.testTag("agent_captcha_resume")) {
+                                            Text("Resume")
+                                        }
+                                        OutlinedButton(onClick = onStop) {
+                                            Text("Stop")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Approval Card before pay / send / delete
+                        if (pendingApproval != null) {
+                            Card(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                                    .testTag("agent_approval_card"),
+                                colors = CardDefaults.cardColors(containerColor = ShieldRed.copy(alpha = 0.14f)),
+                                border = BorderStroke(1.5.dp, ShieldRed)
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(Icons.Default.Warning, contentDescription = null, tint = ShieldRed, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = "Approval required: ${pendingApproval.category.label}",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = MaterialTheme.colorScheme.error
+                                        )
+                                    }
+                                    Text(
+                                        text = "${pendingApproval.reason}\nAction: ${pendingApproval.action} -> \"${pendingApproval.targetLabel}\"",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Button(
+                                            onClick = onApprovePending,
+                                            colors = ButtonDefaults.buttonColors(containerColor = ShieldRed, contentColor = Color.White),
+                                            modifier = Modifier.testTag("agent_approve_button")
+                                        ) {
+                                            Text("Approve once")
+                                        }
+                                        OutlinedButton(
+                                            onClick = onDenyPending,
+                                            modifier = Modifier.testTag("agent_deny_button")
+                                        ) {
+                                            Text("Cancel")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+
+                        // Chat History
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (messages.isEmpty()) {
+                                item {
+                                    AgentEmptyWelcomeCard(
+                                        onPickStarter = { starter ->
+                                            if (!isRunning) onRunGoal(starter)
+                                        },
+                                        onOpenKeys = onOpenKeys
+                                    )
+                                }
+                            } else {
+                                items(messages, key = { it.id }) { msg ->
+                                    AgentMessageBubble(msg = msg)
+                                }
+                            }
+                        }
+
+                        // Clickable cited sources strip
+                        if (researchSources.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                                    .testTag("agent_sources_strip"),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                researchSources.forEachIndexed { idx, src ->
+                                    Surface(
+                                        onClick = { onOpenSourceUrl(src.url) },
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("agent_source_chip_$idx")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Language,
+                                                contentDescription = "Open source ${src.title}",
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                            Text(
+                                                text = "[${idx + 1}] ${AgentResearchLogic.hostLabel(src.url)}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
 
-            // Clickable cited source links from Chat Research / Multi-Tab synthesis
-            if (researchSources.isNotEmpty()) {
+                // Voice feedback
+                voiceNotice?.let { notice ->
+                    Text(
+                        text = notice,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = WarningAmber,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 2.dp)
+                            .testTag("agent_voice_notice")
+                    )
+                }
+
+                // ALWAYS-VISIBLE Glassmorphic Input & Send Dock Bar (visible in MINIMIZED, COMPACT, and EXPANDED!)
+                val inputBorderColor = when {
+                    inputFocused -> MaterialTheme.colorScheme.primary.copy(alpha = 0.85f)
+                    inputText.isNotBlank() -> MaterialTheme.colorScheme.primary.copy(alpha = 0.50f)
+                    else -> MaterialTheme.colorScheme.outlineVariant
+                }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 12.dp, vertical = 4.dp)
-                        .testTag("agent_sources_strip"),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                        .clip(RoundedCornerShape(26.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.92f))
+                        .border(1.dp, inputBorderColor, RoundedCornerShape(26.dp))
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    researchSources.forEachIndexed { idx, src ->
-                        AssistChip(
-                            onClick = { onOpenSourceUrl(src.url) },
-                            label = {
-                                Text(
-                                    text = "[${idx + 1}] ${AgentResearchLogic.hostLabel(src.url)}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    maxLines = 1
-                                )
-                            },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Default.Language,
-                                    contentDescription = "Open source ${src.title}",
-                                    modifier = Modifier.size(14.dp)
-                                )
-                            },
-                            modifier = Modifier.testTag("agent_source_chip_$idx")
+                    IconButton(
+                        onClick = {
+                            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                                putExtra(RecognizerIntent.EXTRA_LANGUAGE, voiceLocale)
+                                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, voiceLocale)
+                                putExtra(RecognizerIntent.EXTRA_PROMPT, voicePrompt)
+                            }
+                            runCatching { voiceLauncher.launch(intent) }
+                                .onFailure { voiceNotice = voiceUnavailable }
+                        },
+                        enabled = !isRunning,
+                        modifier = Modifier.testTag("agent_voice_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Mic,
+                            contentDescription = stringResource(R.string.cd_voice_input),
+                            tint = if (!isRunning) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
                         )
                     }
-                }
-            }
 
-            // Optional voice status feedback (e.g. if recognizer unavailable)
-            voiceNotice?.let { notice ->
-                Text(
-                    text = notice,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = WarningAmber,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(MaterialTheme.colorScheme.surfaceContainer)
-                        .padding(horizontal = 14.dp, vertical = 4.dp)
-                        .testTag("agent_voice_notice")
-                )
-            }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(vertical = 8.dp),
+                        contentAlignment = Alignment.CenterStart
+                    ) {
+                        if (inputText.isEmpty()) {
+                            Text(
+                                text = stringResource(R.string.agent_prompt_hint),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        BasicTextField(
+                            value = inputText,
+                            onValueChange = {
+                                inputText = it
+                                voiceNotice = null
+                            },
+                            singleLine = detent == AgentSheetDetent.MINIMIZED,
+                            maxLines = if (detent == AgentSheetDetent.MINIMIZED) 1 else 3,
+                            textStyle = MaterialTheme.typography.bodySmall.copy(
+                                color = MaterialTheme.colorScheme.onSurface
+                            ),
+                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                            keyboardActions = KeyboardActions(
+                                onSend = {
+                                    if (inputText.isNotBlank() && !isRunning) {
+                                        onRunGoal(inputText.trim())
+                                        inputText = ""
+                                    }
+                                }
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onFocusChanged { inputFocused = it.isFocused }
+                                .testTag("agent_prompt_input")
+                        )
+                    }
 
-            // Prompt bar (zero API key or URL fields!)
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.surfaceContainer)
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(
-                    onClick = {
-                        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                            putExtra(RecognizerIntent.EXTRA_LANGUAGE, voiceLocale)
-                            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, voiceLocale)
-                            putExtra(RecognizerIntent.EXTRA_PROMPT, voicePrompt)
-                        }
-                        runCatching {
-                            voiceLauncher.launch(intent)
-                        }.onFailure {
-                            voiceNotice = voiceUnavailable
-                        }
-                    },
-                    enabled = !isRunning,
-                    modifier = Modifier.testTag("agent_voice_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Mic,
-                        contentDescription = stringResource(R.string.cd_voice_input),
-                        tint = if (!isRunning) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                OutlinedTextField(
-                    value = inputText,
-                    onValueChange = {
-                        inputText = it
-                        voiceNotice = null
-                    },
-                    placeholder = { Text(stringResource(R.string.agent_prompt_hint), style = MaterialTheme.typography.bodySmall) },
-                    singleLine = true,
-                    shape = RoundedCornerShape(22.dp),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(
-                        onSend = {
-                            if (inputText.isNotBlank() && !isRunning) {
+                    Spacer(modifier = Modifier.width(4.dp))
+
+                    val canSend = inputText.isNotBlank() && !isRunning
+                    IconButton(
+                        onClick = {
+                            if (isRunning) {
+                                onStop()
+                            } else if (canSend) {
                                 onRunGoal(inputText.trim())
                                 inputText = ""
                             }
+                        },
+                        enabled = canSend || isRunning,
+                        modifier = Modifier.testTag("agent_send_button")
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    when {
+                                        isRunning -> SolidColor(ShieldRed)
+                                        canSend -> Brush.linearGradient(
+                                            listOf(
+                                                MaterialTheme.colorScheme.primary,
+                                                MaterialTheme.colorScheme.secondary
+                                            )
+                                        )
+                                        else -> SolidColor(MaterialTheme.colorScheme.surfaceContainerHighest)
+                                    }
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (isRunning) Icons.Default.Stop else Icons.AutoMirrored.Filled.Send,
+                                contentDescription = if (isRunning) {
+                                    stringResource(R.string.cd_stop_agent)
+                                } else {
+                                    stringResource(R.string.agent_send)
+                                },
+                                tint = if (canSend || isRunning) {
+                                    MaterialTheme.colorScheme.onPrimary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.size(17.dp)
+                            )
                         }
-                    ),
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AgentModeSegmentedBar(
+    selectedMode: AgentExecutionMode,
+    enabled: Boolean,
+    onSelectMode: (AgentExecutionMode) -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp)
+            .testTag("agent_mode_strip")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            AgentExecutionMode.entries.forEach { mode ->
+                val selected = selectedMode == mode
+                val shortLabel = when (mode) {
+                    AgentExecutionMode.AUTO -> "Auto"
+                    AgentExecutionMode.CHAT_RESEARCH -> "Research"
+                    AgentExecutionMode.MULTI_TAB -> "Tabs ≤${AgentResearchLogic.MAX_BG_AGENT_TABS}"
+                    AgentExecutionMode.NAVIGATE -> "Browse"
+                }
+                Box(
                     modifier = Modifier
                         .weight(1f)
-                        .testTag("agent_prompt_input")
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                IconButton(
-                    onClick = {
-                        if (inputText.isNotBlank() && !isRunning) {
-                            onRunGoal(inputText.trim())
-                            inputText = ""
-                        }
-                    },
-                    enabled = inputText.isNotBlank() && !isRunning,
-                    modifier = Modifier.testTag("agent_send_button")
+                        .minimumInteractiveComponentSize()
+                        .height(32.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(
+                            if (selected) {
+                                Brush.horizontalGradient(
+                                    listOf(
+                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.28f),
+                                        MaterialTheme.colorScheme.secondary.copy(alpha = 0.22f)
+                                    )
+                                )
+                            } else {
+                                SolidColor(Color.Transparent)
+                            }
+                        )
+                        .border(
+                            width = if (selected) 0.8.dp else 0.dp,
+                            color = if (selected) {
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+                            } else {
+                                Color.Transparent
+                            },
+                            shape = RoundedCornerShape(11.dp)
+                        )
+                        .clickable(enabled = enabled) { onSelectMode(mode) }
+                        .testTag("agent_mode_${mode.name.lowercase()}"),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.Send,
-                        contentDescription = stringResource(R.string.agent_send),
-                        tint = if (inputText.isNotBlank() && !isRunning) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                    Text(
+                        text = shortLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                        ),
+                        color = if (selected) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompactToolPill(
+    label: String,
+    icon: ImageVector,
+    onClick: () -> Unit,
+    testTag: String? = null
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .then(if (testTag != null) Modifier.testTag(testTag) else Modifier)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(14.dp)
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun AgentEmptyWelcomeCard(
+    onPickStarter: (String) -> Unit,
+    onOpenKeys: () -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier.padding(12.dp),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Security,
+                    contentDescription = null,
+                    tint = SafeGreen,
+                    modifier = Modifier.size(18.dp)
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "Private MV3 Agent & Fast Research",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Research uses 0 extra tabs. Passwords, OTPs & cards are never touched. Tap the key icon for Gemini, Groq & OpenRouter fallback.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = "Manage API Keys →",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clickable(onClick = onOpenKeys)
+                            .padding(vertical = 4.dp)
+                    )
+                }
+            }
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            listOf(
+                "Compare top budget phones",
+                "Latest tech news summary",
+                "Summarize this page"
+            ).forEach { starter ->
+                Surface(
+                    onClick = { onPickStarter(starter) },
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
+                    border = BorderStroke(0.7.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                    modifier = Modifier.minimumInteractiveComponentSize()
+                ) {
+                    Text(
+                        text = starter,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AgentMessageBubble(msg: AgentChatMessage) {
+    val isUser = msg.role == "user"
+    val bg = when (msg.role) {
+        "user" -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f)
+        "safety" -> WarningAmber.copy(alpha = 0.14f)
+        "system" -> MaterialTheme.colorScheme.surfaceContainerLow
+        else -> MaterialTheme.colorScheme.surfaceContainerHigh
+    }
+    val borderColor = when (msg.role) {
+        "user" -> MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+        "safety" -> WarningAmber.copy(alpha = 0.45f)
+        "system" -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+        else -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)
+    }
+    val badgeColor = when {
+        msg.badge.contains("VERIFIED") -> SafeGreen
+        msg.badge.contains("SAFETY") || msg.badge.contains("ERROR") -> WarningAmber
+        msg.badge.contains("STOPPED") -> ShieldRed
+        else -> MaterialTheme.colorScheme.primary
+    }
+
+    Box(
+        modifier = Modifier.fillMaxWidth(),
+        contentAlignment = if (isUser) Alignment.CenterEnd else Alignment.CenterStart
+    ) {
+        Surface(
+            shape = RoundedCornerShape(
+                topStart = 14.dp,
+                topEnd = 14.dp,
+                bottomStart = if (isUser) 14.dp else 4.dp,
+                bottomEnd = if (isUser) 4.dp else 14.dp
+            ),
+            color = bg,
+            border = BorderStroke(0.6.dp, borderColor),
+            modifier = Modifier.widthIn(max = 320.dp)
+        ) {
+            SelectionContainer {
+                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    if (msg.badge.isNotEmpty()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            modifier = Modifier.padding(bottom = 2.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(badgeColor)
+                            )
+                            Text(
+                                text = msg.badge,
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = badgeColor,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Text(
+                        text = msg.text,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface
                     )
                 }
             }
