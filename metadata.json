@@ -1,0 +1,6 @@
+{
+  "name": "Munsi Browser",
+  "description": "Private, secure, open-source browser with content blocking, extensions manager, Incognito mode, DevTools inspector, Task Manager, and WebRTC IP controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

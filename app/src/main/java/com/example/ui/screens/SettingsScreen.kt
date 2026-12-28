@@ -1,0 +1,440 @@
+package com.example.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.DeleteForever
+import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import com.example.R
+import com.example.data.BrowserSettings
+import com.example.data.InternalUrls
+import com.example.data.SearchEngine
+import com.example.data.ThemeMode
+import com.example.data.WebRtcPolicy
+import com.example.ui.components.MunsiOrbitalLogo
+
+@Composable
+fun SettingsScreen(
+    settings: BrowserSettings,
+    onSetThemeMode: (ThemeMode) -> Unit,
+    onSetSearchEngine: (SearchEngine) -> Unit,
+    onSetWebRtcPolicy: (WebRtcPolicy) -> Unit,
+    onSetEnhancedDarkMode: (Boolean) -> Unit,
+    onSetBottomToolbar: (Boolean) -> Unit,
+    onSetExternalDownloadManager: (Boolean) -> Unit,
+    onSetBlockThirdPartyCookies: (Boolean) -> Unit,
+    onSetDoNotTrack: (Boolean) -> Unit,
+    onSetHttpsOnly: (Boolean) -> Unit,
+    onSetJavaScriptEnabled: (Boolean) -> Unit,
+    onSetJavaScriptOptimizer: (Boolean) -> Unit,
+    onSetPinExtensionsButton: (Boolean) -> Unit,
+    onClearAllBrowsingData: () -> Unit,
+    onNavigate: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var showWebRtcDialog by remember { mutableStateOf(false) }
+    var showSearchDialog by remember { mutableStateOf(false) }
+    var showThemeDialog by remember { mutableStateOf(false) }
+    var showClearConfirm by remember { mutableStateOf(false) }
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background),
+        contentAlignment = Alignment.TopCenter
+    ) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = 760.dp),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            item {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.Settings, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(stringResource(R.string.settings_title), style = MaterialTheme.typography.headlineSmall)
+                }
+            }
+
+            // Privacy & Security (incl. WebRTC IP Policy from README.md)
+            item {
+                SettingsSection(title = "Privacy and security") {
+                    ClickableSettingRow(
+                        title = "WebRTC IP policy",
+                        subtitle = "${settings.webRtcPolicy.label} — ${settings.webRtcPolicy.description}",
+                        onClick = { showWebRtcDialog = true },
+                        tag = "settings_webrtc_policy"
+                    )
+                    HorizontalDivider()
+                    ToggleSettingRow(
+                        title = "Block third-party cookies",
+                        subtitle = "Prevent cross-site tracking cookies in WebView.",
+                        checked = settings.blockThirdPartyCookies,
+                        onCheckedChange = onSetBlockThirdPartyCookies
+                    )
+                    HorizontalDivider()
+                    ToggleSettingRow(
+                        title = "Send Do Not Track",
+                        subtitle = "Advertises DNT preference to websites.",
+                        checked = settings.doNotTrack,
+                        onCheckedChange = onSetDoNotTrack
+                    )
+                    HorizontalDivider()
+                    ToggleSettingRow(
+                        title = "HTTPS-Only upgrades",
+                        subtitle = "Defaults typed domains to encrypted HTTPS connections.",
+                        checked = settings.httpsOnly,
+                        onCheckedChange = onSetHttpsOnly
+                    )
+                    HorizontalDivider()
+                    ToggleSettingRow(
+                        title = "JavaScript",
+                        subtitle = "Allow websites to execute JavaScript.",
+                        checked = settings.javaScriptEnabled,
+                        onCheckedChange = onSetJavaScriptEnabled
+                    )
+                    HorizontalDivider()
+                    ToggleSettingRow(
+                        title = "JavaScript optimizer",
+                        subtitle = "Controls high-speed JS optimization preference.",
+                        checked = settings.javaScriptOptimizer,
+                        onCheckedChange = onSetJavaScriptOptimizer
+                    )
+                    HorizontalDivider()
+                    Spacer(modifier = Modifier.height(6.dp))
+                    OutlinedButton(
+                        onClick = { showClearConfirm = true },
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                        modifier = Modifier.fillMaxWidth().testTag("settings_clear_data_button")
+                    ) {
+                        Icon(Icons.Default.DeleteForever, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Clear browsing data")
+                    }
+                }
+            }
+
+            // Search engine
+            item {
+                SettingsSection(title = "Search engine") {
+                    ClickableSettingRow(
+                        title = "Default search engine",
+                        subtitle = settings.searchEngine.label,
+                        onClick = { showSearchDialog = true },
+                        tag = "settings_search_engine"
+                    )
+                }
+            }
+
+            // Appearance
+            item {
+                SettingsSection(title = "Appearance") {
+                    ClickableSettingRow(
+                        title = "Theme",
+                        subtitle = settings.themeMode.label,
+                        onClick = { showThemeDialog = true },
+                        tag = "settings_theme_mode"
+                    )
+                    HorizontalDivider()
+                    ToggleSettingRow(
+                        title = "Enhanced dark mode for websites",
+                        subtitle = "Apply smart dark CSS styling to bright sites.",
+                        checked = settings.enhancedDarkMode,
+                        onCheckedChange = onSetEnhancedDarkMode
+                    )
+                    HorizontalDivider()
+                    ToggleSettingRow(
+                        title = "Bottom address bar",
+                        subtitle = "Position the omnibox and controls at the bottom.",
+                        checked = settings.bottomToolbar,
+                        onCheckedChange = onSetBottomToolbar
+                    )
+                    HorizontalDivider()
+                    ToggleSettingRow(
+                        title = "Pin extensions button",
+                        subtitle = "Show the extensions icon on tablet/wide toolbars.",
+                        checked = settings.pinExtensionsButton,
+                        onCheckedChange = onSetPinExtensionsButton
+                    )
+                }
+            }
+
+            // Downloads & Advanced
+            item {
+                SettingsSection(title = "Downloads & advanced") {
+                    ToggleSettingRow(
+                        title = "External download manager",
+                        subtitle = "Hand off downloads to external Android download apps.",
+                        checked = settings.externalDownloadManager,
+                        onCheckedChange = onSetExternalDownloadManager
+                    )
+                    HorizontalDivider()
+                    ClickableSettingRow(
+                        title = "Chrome URLs & debug pages",
+                        subtitle = "View chrome://chrome-urls, flags, Task manager & DevTools.",
+                        onClick = { onNavigate(InternalUrls.CHROME_URLS) },
+                        tag = "settings_chrome_urls"
+                    )
+                }
+            }
+
+            // About
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        MunsiOrbitalLogo(size = 44.dp)
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column {
+                            Text("Munsi Browser v1.0.0", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                "Privacy-first Android browser rewritten from Titanium Browser for Android (GPL-2.0).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showWebRtcDialog) {
+        AlertDialog(
+            onDismissRequest = { showWebRtcDialog = false },
+            icon = { Icon(Icons.Default.Security, contentDescription = null) },
+            title = { Text("WebRTC IP policy") },
+            text = {
+                Column {
+                    WebRtcPolicy.entries.forEach { policy ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    onSetWebRtcPolicy(policy)
+                                    showWebRtcDialog = false
+                                }
+                                .padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = settings.webRtcPolicy == policy,
+                                onClick = {
+                                    onSetWebRtcPolicy(policy)
+                                    showWebRtcDialog = false
+                                }
+                            )
+                            Column(modifier = Modifier.padding(start = 6.dp)) {
+                                Text(policy.label, style = MaterialTheme.typography.titleSmall)
+                                Text(policy.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showWebRtcDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
+    if (showSearchDialog) {
+        AlertDialog(
+            onDismissRequest = { showSearchDialog = false },
+            title = { Text("Search engine") },
+            text = {
+                Column {
+                    SearchEngine.entries.forEach { engine ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    onSetSearchEngine(engine)
+                                    showSearchDialog = false
+                                }
+                                .padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = settings.searchEngine == engine,
+                                onClick = {
+                                    onSetSearchEngine(engine)
+                                    showSearchDialog = false
+                                }
+                            )
+                            Text(engine.label, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(start = 8.dp))
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSearchDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
+    if (showThemeDialog) {
+        AlertDialog(
+            onDismissRequest = { showThemeDialog = false },
+            title = { Text("Theme") },
+            text = {
+                Column {
+                    ThemeMode.entries.forEach { mode ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    onSetThemeMode(mode)
+                                    showThemeDialog = false
+                                }
+                                .padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = settings.themeMode == mode,
+                                onClick = {
+                                    onSetThemeMode(mode)
+                                    showThemeDialog = false
+                                }
+                            )
+                            Text(mode.label, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(start = 8.dp))
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showThemeDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
+    if (showClearConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearConfirm = false },
+            title = { Text("Clear browsing data?") },
+            text = { Text("This deletes browsing history, cookies, cached files, form data, and site storage.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showClearConfirm = false
+                        onClearAllBrowsingData()
+                    }
+                ) { Text("Clear", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearConfirm = false }) { Text("Cancel") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun SettingsSection(
+    title: String,
+    content: @Composable () -> Unit
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.primary
+            )
+            content()
+        }
+    }
+}
+
+@Composable
+private fun ClickableSettingRow(
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit,
+    tag: String
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(vertical = 8.dp)
+            .testTag(tag)
+    ) {
+        Text(title, style = MaterialTheme.typography.bodyLarge)
+        Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun ToggleSettingRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
