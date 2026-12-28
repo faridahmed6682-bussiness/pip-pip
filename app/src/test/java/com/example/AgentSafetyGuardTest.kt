@@ -1,7 +1,11 @@
 package com.example
 
 import com.example.agent.AgentLoopGuard
+import com.example.agent.AgentPlanStep
 import com.example.agent.AgentSafetyGuard
+import com.example.agent.AgentTaskCheckpoint
+import com.example.agent.DomElementSnapshot
+import com.example.agent.PageDomSnapshot
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -165,5 +169,77 @@ class AgentSafetyGuardTest {
         assertTrue(AgentSafetyGuard.isSnapshotFresh(expectedSnapshotId = 105L, currentSnapshotId = 105L))
         assertFalse(AgentSafetyGuard.isSnapshotFresh(expectedSnapshotId = 104L, currentSnapshotId = 105L))
         assertFalse(AgentSafetyGuard.isSnapshotFresh(expectedSnapshotId = 0L, currentSnapshotId = 0L))
+    }
+
+    @Test
+    fun bengaliRiskyActionsAndSensitiveFieldsAreBlocked() {
+        assertTrue(AgentSafetyGuard.isSensitiveField(type = "text", ariaLabel = "আপনার পাসওয়ার্ড দিন"))
+        assertTrue(AgentSafetyGuard.isSensitiveField(type = "text", ariaLabel = "ওটিপি কোড"))
+        assertEquals(
+            AgentSafetyGuard.RiskCategory.PAY,
+            AgentSafetyGuard.evaluateApprovalRequirement("click", "পেমেন্ট সম্পন্ন করুন")?.category
+        )
+        assertEquals(
+            AgentSafetyGuard.RiskCategory.SEND,
+            AgentSafetyGuard.evaluateApprovalRequirement("click", "আবেদন জমা দিন")?.category
+        )
+        assertEquals(
+            AgentSafetyGuard.RiskCategory.DELETE,
+            AgentSafetyGuard.evaluateApprovalRequirement("click", "একাউন্ট মুছে ফেলুন")?.category
+        )
+    }
+
+    @Test
+    fun safeKeyGuardAllowsOnlyNavigationAndSubmitKeys() {
+        assertTrue(AgentSafetyGuard.isSafeKey("Enter"))
+        assertTrue(AgentSafetyGuard.isSafeKey("escape"))
+        assertTrue(AgentSafetyGuard.isSafeKey("Tab"))
+        assertFalse(AgentSafetyGuard.isSafeKey("Control+Shift+I"))
+        assertFalse(AgentSafetyGuard.isSafeKey("F12"))
+    }
+
+    @Test
+    fun compactRefSnapshotRedactsSensitiveAndIsMuchShorterThanJson() {
+        val snap = PageDomSnapshot(
+            url = "https://example.com/form",
+            title = "Example Form",
+            captchaDetected = false,
+            elements = listOf(
+                DomElementSnapshot(1, "input", "text", "Full Name", false, false, inViewport = true, required = true),
+                DomElementSnapshot(2, "input", "password", "Secret", true, false, inViewport = true),
+                DomElementSnapshot(3, "button", "", "Next", false, false, inViewport = true)
+            ),
+            textExcerpt = "Welcome to example form.",
+            snapshotId = 42L
+        )
+        val compact = snap.toCompactRefText()
+        assertTrue(compact.contains("snap:42"))
+        assertTrue(compact.contains("[1] inp:text \"Full Name\" vp req"))
+        assertTrue(compact.contains("[2] inp:password \"[REDACTED_SENSITIVE]\" vp sens"))
+        assertTrue(compact.contains("[3] btn \"Next\" vp"))
+        assertFalse(compact.contains("Secret"))
+        // Compact ref format stays dramatically smaller than verbose JSON objects
+        assertTrue(compact.length < 220)
+    }
+
+    @Test
+    fun checkpointPlanTracksProgressAndResumeState() {
+        val plan = AgentTaskCheckpoint.buildPlan(listOf("Open site", "Fill form", "Verify"), activeIndex = 1)
+        assertEquals(AgentPlanStep.Status.DONE, plan[0].status)
+        assertEquals(AgentPlanStep.Status.ACTIVE, plan[1].status)
+        assertEquals(AgentPlanStep.Status.PENDING, plan[2].status)
+
+        val cp = AgentTaskCheckpoint(
+            goal = "Search jobs",
+            currentStep = 4,
+            status = AgentTaskCheckpoint.Status.PAUSED,
+            plan = plan,
+            history = listOf("click(2) -> OK"),
+            lastUrl = "https://example.com"
+        )
+        assertTrue(cp.canResume)
+        assertFalse(cp.copy(status = AgentTaskCheckpoint.Status.COMPLETED).canResume)
+        assertFalse(cp.copy(currentStep = AgentSafetyGuard.MAX_AGENT_STEPS).canResume)
+        assertFalse(cp.copy(goal = "   ").canResume)
     }
 }

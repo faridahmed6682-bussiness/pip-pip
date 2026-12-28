@@ -14,29 +14,33 @@ object AgentSafetyGuard {
     const val MAX_AGENT_STEPS = 25
 
     private val SENSITIVE_FIELD_REGEX = Regex(
-        pattern = "(pass(word|code)?|pwd|(^|[^a-z0-9])(pin|otp|2fa|mfa|totp|cvv|cvc|csc|iban|ssn)([^a-z0-9]|$)|one[-_\\s]?time|verif(y|ication)[-\\s_]?code|card[-_\\s]?(num|holder)|cc[-_\\s]?(num|csc|exp|number)|credit[-_\\s]?card|debit[-_\\s]?card|expir(y|ation)|exp[-_\\s]?date|routing[-_\\s]?num|social[-_\\s]?sec|bank[-_\\s]?account)",
+        pattern = "(pass(word|code)?|pwd|(^|[^a-z0-9])(pin|otp|2fa|mfa|totp|cvv|cvc|csc|iban|ssn)([^a-z0-9]|$)|one[-_\\s]?time|verif(y|ication)[-\\s_]?code|card[-_\\s]?(num|holder)|cc[-_\\s]?(num|csc|exp|number)|credit[-_\\s]?card|debit[-_\\s]?card|expir(y|ation)|exp[-_\\s]?date|routing[-_\\s]?num|social[-_\\s]?sec|bank[-_\\s]?account|পাসওয়ার্ড|পাসওয়ার্ড|ওটিপি|পিন|কার্ড\\s*নম্বর|সিভিভি)",
         option = RegexOption.IGNORE_CASE
     )
 
     private val CAPTCHA_REGEX = Regex(
-        pattern = "(g-recaptcha|h-captcha|hcaptcha\\.com|recaptcha/api|challenges\\.cloudflare\\.com|cf-turnstile|cf-challenge|arkoselabs|funcaptcha|verify\\s+you\\s+are\\s+human|i'?m\\s+not\\s+a\\s+robot|complete\\s+the\\s+security\\s+check|prove\\s+you\\s+are\\s+human)",
+        pattern = "(g-recaptcha|h-captcha|hcaptcha\\.com|recaptcha/api|challenges\\.cloudflare\\.com|cf-turnstile|cf-challenge|arkoselabs|funcaptcha|verify\\s+you\\s+are\\s+human|i'?m\\s+not\\s+a\\s+robot|complete\\s+the\\s+security\\s+check|prove\\s+you\\s+are\\s+human|আপনি\\s+মানুষ\\s+কিনা)",
         option = RegexOption.IGNORE_CASE
     )
 
     private val PAY_ACTION_REGEX = Regex(
-        pattern = "\\b(pay|pay\\s+now|checkout|check\\s+out|purchase|buy\\s+now|place\\s+order|confirm\\s+order|complete\\s+purchase|subscribe|charge\\s+card|transfer\\s+money|wire\\s+transfer|submit\\s+payment)\\b",
+        pattern = "(\\b(pay|pay\\s+now|checkout|check\\s+out|purchase|buy\\s+now|place\\s+order|confirm\\s+order|complete\\s+purchase|subscribe|charge\\s+card|transfer\\s+money|wire\\s+transfer|submit\\s+payment)\\b|পেমেন্ট|পরিশোধ|কিনুন|অর্ডার\\s*করুন|টাকা\\s*পাঠান|ট্রান্সফার|উইথড্র)",
         option = RegexOption.IGNORE_CASE
     )
 
     private val SEND_ACTION_REGEX = Regex(
-        pattern = "\\b(send|send\\s+message|send\\s+email|submit\\s+form|post\\s+comment|publish|reply|tweet|send\\s+now)\\b",
+        pattern = "(\\b(send|send\\s+message|send\\s+email|submit\\s+form|final\\s+submit|post\\s+comment|publish|reply|tweet|send\\s+now)\\b|পাঠান|সাবমিট|জমা\\s*দিন|আবেদন\\s*জমা|নিশ্চিত\\s*করুন|পোস্ট\\s*করুন)",
         option = RegexOption.IGNORE_CASE
     )
 
     private val DELETE_ACTION_REGEX = Regex(
-        pattern = "\\b(delete|remove\\s+account|delete\\s+account|deactivate|permanently\\s+remove|wipe|erase|cancel\\s+subscription|unsubscribe\\s+all|drop\\s+table|revoke\\s+all)\\b",
+        pattern = "(\\b(delete|remove\\s+account|delete\\s+account|deactivate|permanently\\s+remove|wipe|erase|cancel\\s+subscription|unsubscribe\\s+all|drop\\s+table|revoke\\s+all)\\b|মুছে\\s*ফেলুন|ডিলিট|একাউন্ট\\s*বন্ধ|অ্যাকাউন্ট\\s*মুছুন|নিষ্ক্রিয়)",
         option = RegexOption.IGNORE_CASE
     )
+
+    val ALLOWED_KEYS = setOf("enter", "escape", "tab", "backspace", "arrowdown", "arrowup")
+
+    fun isSafeKey(key: String): Boolean = key.trim().lowercase() in ALLOWED_KEYS
 
     enum class RiskCategory(val label: String) {
         PAY("Payment / Purchase"),

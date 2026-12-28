@@ -2,6 +2,7 @@ package com.example.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -35,6 +36,7 @@ import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.DesktopWindows
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.History
@@ -42,6 +44,8 @@ import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
@@ -120,6 +124,8 @@ fun BrowserToolbar(
     onNewIncognitoTab: () -> Unit,
     onOpenBookmarks: () -> Unit,
     onOpenHistory: () -> Unit,
+    onOpenDownloads: () -> Unit = {},
+    onOpenReaderMode: () -> Unit = {},
     onOpenFlags: () -> Unit,
     onOpenTaskManager: () -> Unit,
     onOpenDevTools: () -> Unit,
@@ -255,11 +261,20 @@ fun BrowserToolbar(
                         }
                     }
 
-                    // Wide rounded pill address bar matching screenshot
+                    // Wide rounded pill address bar with subtle glassmorphic border
                     Surface(
                         modifier = Modifier
                             .weight(1f)
-                            .height(44.dp),
+                            .height(44.dp)
+                            .border(
+                                width = 1.dp,
+                                color = if (isFocused) {
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
+                                } else {
+                                    MaterialTheme.colorScheme.outlineVariant
+                                },
+                                shape = RoundedCornerShape(22.dp)
+                            ),
                         shape = RoundedCornerShape(22.dp),
                         color = pillBg
                     ) {
@@ -269,21 +284,21 @@ fun BrowserToolbar(
                                 .padding(start = 2.dp, end = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            // Left tune / sliders icon opens site info & content blocker popup
+                            // Left padlock / incognito icon opens site info & content blocker popup
                             IconButton(
                                 onClick = onOpenShieldPopup,
                                 modifier = Modifier.testTag("toolbar_shield_button")
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
-                                        imageVector = if (tab.isIncognito) Icons.Default.VisibilityOff else Icons.Default.Tune,
+                                        imageVector = if (tab.isIncognito) Icons.Default.VisibilityOff else Icons.Default.Lock,
                                         contentDescription = stringResource(R.string.cd_site_info),
                                         tint = when {
                                             tab.isIncognito -> MaterialTheme.colorScheme.primary
                                             tab.blockedCount > 0 && blockerActive -> SafeGreen
                                             else -> MaterialTheme.colorScheme.onSurfaceVariant
                                         },
-                                        modifier = Modifier.size(19.dp)
+                                        modifier = Modifier.size(18.dp)
                                     )
                                     if (tab.blockedCount > 0 && blockerActive) {
                                         Box(
@@ -435,42 +450,15 @@ fun BrowserToolbar(
                         }
                     }
 
-                    // Overflow menu
-                    Box {
-                        IconButton(
-                            onClick = { onSetMenuExpanded(!showMenu) },
-                            modifier = Modifier.testTag("toolbar_menu_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.MoreVert,
-                                contentDescription = stringResource(R.string.cd_more_options),
-                                modifier = Modifier.size(21.dp)
-                            )
-                        }
-
-                        BrowserOverflowMenu(
-                            expanded = showMenu,
-                            tab = tab,
-                            onDismiss = { onSetMenuExpanded(false) },
-                            onHome = { onSetMenuExpanded(false); onHome() },
-                            onBack = { onSetMenuExpanded(false); onBack() },
-                            onForward = { onSetMenuExpanded(false); onForward() },
-                            onReload = { onSetMenuExpanded(false); onReloadOrStop() },
-                            onToggleBookmark = { onSetMenuExpanded(false); onToggleBookmark() },
-                            onOpenAgent = { onSetMenuExpanded(false); onToggleAgentPanel() },
-                            onNewTab = onNewTab,
-                            onNewIncognitoTab = onNewIncognitoTab,
-                            onOpenBookmarks = onOpenBookmarks,
-                            onOpenHistory = onOpenHistory,
-                            onOpenExtensions = onOpenExtensions,
-                            onOpenFlags = onOpenFlags,
-                            onOpenTaskManager = onOpenTaskManager,
-                            onOpenDevTools = onOpenDevTools,
-                            onOpenSettings = onOpenSettings,
-                            onToggleDesktopSite = onToggleDesktopSite,
-                            onOpenFindInPage = onOpenFindInPage,
-                            onSharePage = { onSetMenuExpanded(false); onSharePage() },
-                            onOpenInChromeTab = { onSetMenuExpanded(false); onOpenInChromeTab() }
+                    // Overflow menu button (opens elevated glassmorphic OverflowMenuOverlay)
+                    IconButton(
+                        onClick = { onSetMenuExpanded(!showMenu) },
+                        modifier = Modifier.testTag("toolbar_menu_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.MoreVert,
+                            contentDescription = stringResource(R.string.cd_more_options),
+                            modifier = Modifier.size(21.dp)
                         )
                     }
                 }
@@ -546,164 +534,6 @@ private fun LemurTabChip(
                     .width(1.dp)
                     .height(18.dp)
                     .background(dividerColor)
-            )
-        }
-    }
-}
-
-@Composable
-private fun BrowserOverflowMenu(
-    expanded: Boolean,
-    tab: BrowserTab,
-    onDismiss: () -> Unit,
-    onHome: () -> Unit,
-    onBack: () -> Unit,
-    onForward: () -> Unit,
-    onReload: () -> Unit,
-    onToggleBookmark: () -> Unit,
-    onOpenAgent: () -> Unit,
-    onNewTab: () -> Unit,
-    onNewIncognitoTab: () -> Unit,
-    onOpenBookmarks: () -> Unit,
-    onOpenHistory: () -> Unit,
-    onOpenExtensions: () -> Unit,
-    onOpenFlags: () -> Unit,
-    onOpenTaskManager: () -> Unit,
-    onOpenDevTools: () -> Unit,
-    onOpenSettings: () -> Unit,
-    onToggleDesktopSite: () -> Unit,
-    onOpenFindInPage: () -> Unit,
-    onSharePage: () -> Unit,
-    onOpenInChromeTab: () -> Unit
-) {
-    var showMoreToolsSubmenu by remember(expanded) { mutableStateOf(false) }
-
-    DropdownMenu(
-        expanded = expanded,
-        onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.surfaceContainer
-    ) {
-        if (showMoreToolsSubmenu) {
-            DropdownMenuItem(
-                text = { Text("More tools", style = MaterialTheme.typography.titleSmall) },
-                leadingIcon = { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null) },
-                onClick = { showMoreToolsSubmenu = false }
-            )
-            HorizontalDivider()
-            DropdownMenuItem(
-                text = { Text("Task manager") },
-                leadingIcon = { Icon(Icons.Default.Memory, contentDescription = null) },
-                onClick = onOpenTaskManager,
-                modifier = Modifier.testTag("menu_task_manager")
-            )
-            DropdownMenuItem(
-                text = { Text("Developer tools") },
-                leadingIcon = { Icon(Icons.Default.Code, contentDescription = null) },
-                onClick = onOpenDevTools,
-                modifier = Modifier.testTag("menu_devtools")
-            )
-            DropdownMenuItem(
-                text = { Text("Experiments (flags)") },
-                leadingIcon = { Icon(Icons.Default.Flag, contentDescription = null) },
-                onClick = onOpenFlags,
-                modifier = Modifier.testTag("menu_flags")
-            )
-        } else {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 4.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly
-            ) {
-                IconButton(onClick = onHome) {
-                    Icon(Icons.Default.Home, contentDescription = stringResource(R.string.cd_home), modifier = Modifier.size(20.dp))
-                }
-                IconButton(onClick = onBack, enabled = tab.canGoBack || tab.url != InternalUrls.NEW_TAB) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.cd_back), modifier = Modifier.size(20.dp))
-                }
-                IconButton(onClick = onForward, enabled = tab.canGoForward) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = stringResource(R.string.cd_forward), modifier = Modifier.size(20.dp))
-                }
-                IconButton(onClick = onToggleBookmark, enabled = !InternalUrls.isInternal(tab.url)) {
-                    Icon(Icons.Default.BookmarkBorder, contentDescription = stringResource(R.string.cd_bookmark), modifier = Modifier.size(20.dp))
-                }
-                IconButton(onClick = onReload, enabled = !InternalUrls.isInternal(tab.url)) {
-                    Icon(Icons.Default.Refresh, contentDescription = stringResource(R.string.cd_reload), modifier = Modifier.size(20.dp))
-                }
-            }
-            HorizontalDivider()
-            DropdownMenuItem(
-                text = { Text("Pip Pip Agent") },
-                leadingIcon = { Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
-                onClick = onOpenAgent,
-                modifier = Modifier.testTag("menu_agent")
-            )
-            DropdownMenuItem(
-                text = { Text("New tab") },
-                leadingIcon = { Icon(Icons.Default.Add, contentDescription = null) },
-                onClick = onNewTab,
-                modifier = Modifier.testTag("menu_new_tab")
-            )
-            DropdownMenuItem(
-                text = { Text("New Incognito tab") },
-                leadingIcon = { Icon(Icons.Default.VisibilityOff, contentDescription = null) },
-                onClick = onNewIncognitoTab,
-                modifier = Modifier.testTag("menu_new_incognito_tab")
-            )
-            DropdownMenuItem(
-                text = { Text("Bookmarks") },
-                leadingIcon = { Icon(Icons.Default.Bookmark, contentDescription = null) },
-                onClick = onOpenBookmarks
-            )
-            DropdownMenuItem(
-                text = { Text("History") },
-                leadingIcon = { Icon(Icons.Default.History, contentDescription = null) },
-                onClick = onOpenHistory
-            )
-            DropdownMenuItem(
-                text = { Text("Extensions") },
-                leadingIcon = { Icon(Icons.Default.Extension, contentDescription = null) },
-                onClick = onOpenExtensions,
-                modifier = Modifier.testTag("menu_extensions")
-            )
-            DropdownMenuItem(
-                text = { Text("Share") },
-                leadingIcon = { Icon(Icons.Default.Share, contentDescription = null) },
-                enabled = !InternalUrls.isInternal(tab.url),
-                onClick = onSharePage
-            )
-            DropdownMenuItem(
-                text = { Text("Open in Chrome tab") },
-                leadingIcon = { Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null) },
-                enabled = !InternalUrls.isInternal(tab.url),
-                onClick = onOpenInChromeTab,
-                modifier = Modifier.testTag("menu_open_in_chrome_tab")
-            )
-            DropdownMenuItem(
-                text = { Text("Find in page") },
-                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                enabled = !InternalUrls.isInternal(tab.url),
-                onClick = onOpenFindInPage
-            )
-            DropdownMenuItem(
-                text = { Text("Desktop site") },
-                leadingIcon = { Icon(Icons.Default.DesktopWindows, contentDescription = null) },
-                trailingIcon = { Checkbox(checked = tab.isDesktopSite, onCheckedChange = null) },
-                onClick = onToggleDesktopSite
-            )
-            DropdownMenuItem(
-                text = { Text("More tools") },
-                leadingIcon = { Icon(Icons.Default.Code, contentDescription = null) },
-                trailingIcon = { Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                onClick = { showMoreToolsSubmenu = true },
-                modifier = Modifier.testTag("menu_more_tools")
-            )
-            HorizontalDivider()
-            DropdownMenuItem(
-                text = { Text("Settings") },
-                leadingIcon = { Icon(Icons.Default.Settings, contentDescription = null) },
-                onClick = onOpenSettings,
-                modifier = Modifier.testTag("menu_settings")
             )
         }
     }

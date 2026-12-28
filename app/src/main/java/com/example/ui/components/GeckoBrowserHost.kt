@@ -44,9 +44,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material.icons.filled.BookmarkAdd
 import com.example.data.BrowserSettings
 import com.example.data.BrowserTab
 import com.example.data.InternalUrls
+import com.example.data.OfflineQueueItem
 import com.example.engine.ContentBlocker
 import com.example.engine.GeckoEngine
 import kotlinx.coroutines.launch
@@ -122,6 +127,13 @@ fun GeckoBrowserHost(
     onNetworkRequest: (tabId: String, requestUrl: String, blocked: Boolean) -> Unit,
     onFullScreenChanged: (Boolean) -> Unit,
     onNotice: (String) -> Unit,
+    isOffline: Boolean = false,
+    isDarkMode: Boolean = true,
+    offlineQueue: List<OfflineQueueItem> = emptyList(),
+    onSaveForLater: (String) -> Unit = {},
+    onOpenQueued: (String) -> Unit = {},
+    onRemoveQueued: (String) -> Unit = {},
+    onDownloadStarted: (downloadManagerId: Long, fileName: String, url: String, mimeType: String) -> Unit = { _, _, _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val latestSettings = rememberUpdatedState(settings)
@@ -133,6 +145,7 @@ fun GeckoBrowserHost(
     var pendingPermDialog by remember { mutableStateOf<PendingContentPermission?>(null) }
     var pageErrorMessage by remember(tab.id) { mutableStateOf<String?>(null) }
     var pageErrorUrl by remember(tab.id) { mutableStateOf<String?>(null) }
+    var pageErrorCode by remember(tab.id) { mutableStateOf<Int?>(null) }
     var isFullScreen by remember { mutableStateOf(false) }
 
     var pendingFilePrompt by remember {
@@ -210,6 +223,7 @@ fun GeckoBrowserHost(
             override fun onPageStart(session: GeckoSession, url: String) {
                 pageErrorMessage = null
                 pageErrorUrl = null
+                pageErrorCode = null
                 if (!InternalUrls.isInternal(url)) {
                     onTabUpdated(tab.id, url, null, true, 12, null, null)
                 }
@@ -304,6 +318,10 @@ fun GeckoBrowserHost(
             }
 
             override fun onNewSession(session: GeckoSession, uri: String): GeckoResult<GeckoSession> {
+                if (latestSettings.value.blockPopups) {
+                    onNotice("Blocked pop-up window")
+                    return GeckoResult.fromValue(null)
+                }
                 // Real multi-tab GeckoSession preserving window.opener for OAuth, payments & target=_blank
                 val popupSession = onOpenPopupSession(latestTab.value.isIncognito)
                 return GeckoResult.fromValue(popupSession)
@@ -315,6 +333,7 @@ fun GeckoBrowserHost(
                 error: WebRequestError
             ): GeckoResult<String>? {
                 pageErrorUrl = uri ?: latestTab.value.url
+                pageErrorCode = error.code
                 pageErrorMessage = describeWebError(error.code)
                 onTabUpdated(tab.id, null, null, false, 0, null, null)
                 return null
@@ -359,8 +378,8 @@ fun GeckoBrowserHost(
                         }
                     }
                     val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-                    dm.enqueue(req)
-                    onNotice("Downloading $fileName")
+                    val downloadId = dm.enqueue(req)
+                    onDownloadStarted(downloadId, fileName, url, mimeType.substringBefore(';').trim())
                 }.onFailure {
                     onNotice("Download failed: ${it.message ?: "error"}")
                 }
@@ -559,6 +578,7 @@ fun GeckoBrowserHost(
                         isNew = existingSession == null
                     )
                     setSession(session)
+                    GeckoEngine.registerView(session, this)
                 }
             },
             update = { geckoView ->
@@ -566,61 +586,103 @@ fun GeckoBrowserHost(
                 if (targetSession != null && geckoView.session !== targetSession) {
                     attachDelegates(geckoView.context, targetSession, isNew = false)
                     geckoView.setSession(targetSession)
+                    GeckoEngine.registerView(targetSession, geckoView)
+                } else if (targetSession != null) {
+                    GeckoEngine.registerView(targetSession, geckoView)
                 }
             },
             onRelease = { geckoView ->
+                GeckoEngine.unregisterView(geckoView)
                 geckoView.releaseSession()
             }
         )
 
-        // Friendly offline / network / SSL error screen with Retry button
+        // Friendly offline companion OR scratching-head smart error screen
         pageErrorMessage?.let { errText ->
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(MaterialTheme.colorScheme.background)
-                    .padding(24.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    tonalElevation = 4.dp
+            val showOfflineCompanion = isOffline ||
+                pageErrorCode == WebRequestError.ERROR_OFFLINE ||
+                pageErrorCode == WebRequestError.ERROR_UNKNOWN_HOST
+            if (showOfflineCompanion) {
+                OfflineCompanionScreen(
+                    failedUrl = pageErrorUrl ?: tab.url,
+                    message = errText,
+                    offlineQueue = offlineQueue,
+                    mascotAnimationMode = settings.mascotAnimationMode,
+                    isDarkMode = isDarkMode,
+                    isIncognito = tab.isIncognito,
+                    onRetry = {
+                        val retryUrl = pageErrorUrl ?: tab.url
+                        pageErrorMessage = null
+                        pageErrorUrl = null
+                        pageErrorCode = null
+                        existingSession?.loadUri(retryUrl)
+                    },
+                    onSaveForLater = onSaveForLater,
+                    onOpenQueued = onOpenQueued,
+                    onRemoveQueued = onRemoveQueued
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(MaterialTheme.colorScheme.background)
+                        .padding(24.dp),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Column(
-                        modifier = Modifier.padding(24.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    Surface(
+                        shape = RoundedCornerShape(24.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        tonalElevation = 4.dp
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.CloudOff,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.size(44.dp)
-                        )
-                        Text(
-                            text = "Page could not be loaded",
-                            style = MaterialTheme.typography.titleMedium,
-                            textAlign = TextAlign.Center
-                        )
-                        Text(
-                            text = errText,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = TextAlign.Center
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Button(
-                            onClick = {
-                                val retryUrl = pageErrorUrl ?: tab.url
-                                pageErrorMessage = null
-                                pageErrorUrl = null
-                                existingSession?.loadUri(retryUrl)
-                            }
+                        Column(
+                            modifier = Modifier.padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.size(6.dp))
-                            Text("Retry")
+                            PipPipMascot(
+                                size = 122.dp,
+                                mood = MascotMood.SCRATCHING_HEAD,
+                                animationMode = settings.mascotAnimationMode,
+                                isDarkMode = isDarkMode,
+                                isIncognito = tab.isIncognito,
+                                contentDescriptionText = "Cat scratching head because page could not load"
+                            )
+                            Text(
+                                text = "Hmm, couldn't open this page",
+                                style = MaterialTheme.typography.titleMedium,
+                                textAlign = TextAlign.Center
+                            )
+                            Text(
+                                text = errText,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Button(
+                                    onClick = {
+                                        val retryUrl = pageErrorUrl ?: tab.url
+                                        pageErrorMessage = null
+                                        pageErrorUrl = null
+                                        pageErrorCode = null
+                                        existingSession?.loadUri(retryUrl)
+                                    }
+                                ) {
+                                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Retry")
+                                }
+                                if (!(pageErrorUrl ?: tab.url).isBlank()) {
+                                    OutlinedButton(
+                                        onClick = { onSaveForLater(pageErrorUrl ?: tab.url) }
+                                    ) {
+                                        Icon(Icons.Default.BookmarkAdd, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Save")
+                                    }
+                                }
+                            }
                         }
                     }
                 }

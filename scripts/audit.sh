@@ -34,10 +34,9 @@ if grep -rnIE '(AIza[0-9A-Za-z_-]{30,}|gsk_[0-9A-Za-z]{20,}|sk-or-v1-[0-9A-Za-z]
   fail "Potential hardcoded API key detected inside app/src!"
 fi
 
-# 6. Verify no user-facing API key or server URL inputs exist in Compose UI or bundled extension HTML
-if grep -rniE '(Enter your API key|API Key:|Server URL:|Base URL:|OpenRouter key|Groq key|Gemini key)' app/src/main; then
-  fail "User-facing API key or URL input label detected in app/src/main!"
-fi
+# 6. Verify BYOK API keys are stored encrypted via Android Keystore (AES/GCM)
+grep -q 'AndroidKeyStore' app/src/main/java/com/example/agent/AgentKeyVault.kt || fail "AgentKeyVault must use AndroidKeyStore"
+grep -q 'AES/GCM/NoPadding' app/src/main/java/com/example/agent/AgentKeyVault.kt || fail "AgentKeyVault must encrypt keys using AES/GCM/NoPadding"
 
 # 7. Verify safety guard constants exist (25 steps max)
 grep -q 'const val MAX_AGENT_STEPS = 25' app/src/main/java/com/example/agent/AgentSafetyGuard.kt || fail "MAX_AGENT_STEPS must be 25"

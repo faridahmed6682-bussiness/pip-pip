@@ -252,6 +252,16 @@
 
   function setNativeValue(el, value) {
     const tag = (el.tagName || "").toUpperCase();
+    try {
+      el.dispatchEvent(
+        new InputEvent("beforeinput", {
+          bubbles: true,
+          cancelable: true,
+          inputType: "insertText",
+          data: value,
+        })
+      );
+    } catch (_) {}
     if (tag === "INPUT") {
       const setter = Object.getOwnPropertyDescriptor(
         window.HTMLInputElement.prototype,
@@ -271,7 +281,18 @@
     } else {
       el.value = value;
     }
-    el.dispatchEvent(new Event("input", { bubbles: true, cancelable: true }));
+    try {
+      el.dispatchEvent(
+        new InputEvent("input", {
+          bubbles: true,
+          cancelable: true,
+          inputType: "insertText",
+          data: value,
+        })
+      );
+    } catch (_) {
+      el.dispatchEvent(new Event("input", { bubbles: true, cancelable: true }));
+    }
     el.dispatchEvent(new Event("change", { bubbles: true, cancelable: true }));
   }
 
@@ -387,6 +408,214 @@
     };
   }
 
+  // Event-driven MutationObserver wait (avoids heavy polling of body.innerText)
+  function waitForDomStableObserver(maxWaitMs, quietMs) {
+    const capMs = Math.min(Math.max(Number(maxWaitMs || 3500), 300), 6000);
+    const settleMs = Math.min(Math.max(Number(quietMs || 420), 150), 1500);
+    return new Promise((resolve) => {
+      let done = false;
+      let quietTimer = null;
+      let maxTimer = null;
+      let observer = null;
+
+      const finish = () => {
+        if (done) return;
+        done = true;
+        if (quietTimer) clearTimeout(quietTimer);
+        if (maxTimer) clearTimeout(maxTimer);
+        if (observer) {
+          try {
+            observer.disconnect();
+          } catch (_) {}
+        }
+        const finalize = () => resolve(captureFingerprint());
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(() => finalize());
+        } else {
+          finalize();
+        }
+      };
+
+      const bumpQuiet = () => {
+        if (quietTimer) clearTimeout(quietTimer);
+        quietTimer = setTimeout(() => {
+          if (document.readyState === "complete" || document.readyState === "interactive") {
+            finish();
+          } else {
+            bumpQuiet();
+          }
+        }, settleMs);
+      };
+
+      try {
+        observer = new MutationObserver(() => bumpQuiet());
+        const target = document.documentElement || document.body;
+        if (target) {
+          observer.observe(target, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            characterData: true,
+          });
+        }
+      } catch (_) {}
+
+      maxTimer = setTimeout(finish, capMs);
+      bumpQuiet();
+    });
+  }
+
+  // Lightweight Readability-style extractor: strips chrome/ads/nav and emits compact Markdown-like text
+  function extractReadablePage() {
+    const NOISE_SEL =
+      "script, style, noscript, svg, canvas, iframe, nav, footer, aside, [role='navigation'], [role='banner'], [role='contentinfo'], [aria-hidden='true']";
+    const candidates = Array.from(
+      document.querySelectorAll("article, main, [role='main'], .post-content, .article-body, .entry-content")
+    );
+    let bestRoot = null;
+    let bestScore = -1;
+    for (const c of candidates) {
+      if (!isVisible(c)) continue;
+      const textLen = (c.innerText || "").trim().length;
+      if (textLen < 80) continue;
+      const linkLen = Array.from(c.querySelectorAll("a"))
+        .reduce((acc, a) => acc + (a.innerText || "").length, 0);
+      const density = textLen - linkLen * 0.6;
+      if (density > bestScore) {
+        bestScore = density;
+        bestRoot = c;
+      }
+    }
+    const sourceRoot = bestRoot || document.body || document.documentElement;
+    if (!sourceRoot) return { title: document.title || "", url: location.href || "", text: "", chars: 0 };
+
+    const clone = sourceRoot.cloneNode(true);
+    try {
+      clone.querySelectorAll(NOISE_SEL).forEach((n) => n.remove());
+      clone.querySelectorAll("input, textarea, select").forEach((n) => n.remove());
+    } catch (_) {}
+
+    const lines = [];
+    const seenLine = new Set();
+    const blocks = clone.querySelectorAll("h1, h2, h3, h4, p, li, blockquote, pre, tr");
+    if (blocks.length > 0) {
+      for (const b of blocks) {
+        const txt = String(b.innerText || b.textContent || "").replace(/\s+/g, " ").trim();
+        if (txt.length < 3 || seenLine.has(txt)) continue;
+        seenLine.add(txt);
+        const tag = (b.tagName || "").toUpperCase();
+        if (tag === "H1") lines.push("# " + txt);
+        else if (tag === "H2") lines.push("## " + txt);
+        else if (tag === "H3" || tag === "H4") lines.push("### " + txt);
+        else if (tag === "LI") lines.push("- " + txt);
+        else if (tag === "BLOCKQUOTE") lines.push("> " + txt);
+        else lines.push(txt);
+        if (lines.join("\n").length > 6000) break;
+      }
+    }
+    const cleanText = (lines.length > 0 ? lines.join("\n") : String(clone.innerText || clone.textContent || ""))
+      .replace(/\n{3,}/g, "\n\n")
+      .trim()
+      .slice(0, 6000);
+    return {
+      title: document.title || "",
+      url: location.href || "",
+      text: cleanText,
+      chars: cleanText.length,
+    };
+  }
+
+  // Optional Set-of-Marks visual overlay badges for Hybrid Vision Fallback (briefly drawn during screenshot)
+  function setOverlayMarks(visible) {
+    const LAYER_ID = "__pippip_som_layer__";
+    const existing = document.getElementById(LAYER_ID);
+    if (existing) existing.remove();
+    if (!visible) return { ok: true, count: 0 };
+
+    const layer = document.createElement("div");
+    layer.id = LAYER_ID;
+    layer.style.cssText =
+      "position:fixed;inset:0;pointer-events:none;z-index:2147483647;overflow:hidden;";
+    const tagged = document.querySelectorAll("[data-pip-agent-id]");
+    let count = 0;
+    for (const el of tagged) {
+      if (!isVisible(el) || !isInViewport(el)) continue;
+      if (isSensitive(el)) continue;
+      const id = el.getAttribute("data-pip-agent-id");
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 6 || rect.height < 6) continue;
+      const box = document.createElement("div");
+      box.style.cssText =
+        "position:fixed;left:" +
+        Math.max(0, rect.left) +
+        "px;top:" +
+        Math.max(0, rect.top) +
+        "px;width:" +
+        Math.max(8, rect.width) +
+        "px;height:" +
+        Math.max(8, rect.height) +
+        "px;border:1.5px solid #ff5722;box-sizing:border-box;border-radius:3px;";
+      const badge = document.createElement("span");
+      badge.textContent = id;
+      badge.style.cssText =
+        "position:absolute;top:-1px;left:-1px;background:#ff5722;color:#fff;font:bold 10px/12px monospace;padding:0 3px;border-radius:2px;";
+      box.appendChild(badge);
+      layer.appendChild(box);
+      count++;
+      if (count >= 45) break;
+    }
+    (document.documentElement || document.body).appendChild(layer);
+    return { ok: true, count };
+  }
+
+  function pressKeyOnActive(rawKey, allowApprovedSubmit) {
+    const ALLOWED = {
+      enter: "Enter",
+      escape: "Escape",
+      tab: "Tab",
+      backspace: "Backspace",
+      arrowdown: "ArrowDown",
+      arrowup: "ArrowUp",
+    };
+    const norm = String(rawKey || "").trim().toLowerCase();
+    const key = ALLOWED[norm];
+    if (!key) return { status: "UNSUPPORTED_KEY" };
+
+    const target = document.activeElement || document.body || document.documentElement;
+    if (!target) return { status: "NOT_FOUND" };
+    if (isSensitive(target) && norm === "enter") {
+      return { status: "BLOCKED_SENSITIVE", reason: "Refused submitting sensitive field via Enter" };
+    }
+    const opts = { key, code: key, bubbles: true, cancelable: true };
+    target.dispatchEvent(new KeyboardEvent("keydown", opts));
+    if (norm === "enter") {
+      target.dispatchEvent(new KeyboardEvent("keypress", opts));
+    }
+    target.dispatchEvent(new KeyboardEvent("keyup", opts));
+    if (norm === "escape") {
+      try {
+        if (typeof target.blur === "function") target.blur();
+      } catch (_) {}
+    } else if (norm === "enter") {
+      const form = target.closest ? target.closest("form") : null;
+      if (form && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) {
+        const submitLabel = (
+          form.querySelector('button[type="submit"], input[type="submit"]')?.innerText ||
+          form.querySelector('input[type="submit"]')?.value ||
+          ""
+        ).trim();
+        if (!allowApprovedSubmit && APPROVAL_RE.test(submitLabel)) {
+          return { status: "APPROVAL_REQUIRED", label: submitLabel };
+        }
+        try {
+          if (typeof form.requestSubmit === "function") form.requestSubmit();
+          else form.submit();
+        } catch (_) {}
+      }
+    }
+    return { status: "OK", key };
+  }
+
   function applyDarkMode(enabled) {
     const id = "__pippip_dark_mode_style__";
     const existing = document.getElementById(id);
@@ -410,6 +639,14 @@
         return takeSnapshot(Number(msg.snapshotId || Date.now()));
       case "fingerprint":
         return captureFingerprint();
+      case "wait_stable":
+        return waitForDomStableObserver(msg.maxWaitMs, msg.quietMs);
+      case "read_page":
+        return extractReadablePage();
+      case "overlay_marks":
+        return setOverlayMarks(Boolean(msg.visible));
+      case "press_key":
+        return pressKeyOnActive(msg.key, Boolean(msg.allowApprovedSubmit));
       case "scroll": {
         const dir = String(msg.direction || "down");
         if (dir === "top") window.scrollTo({ top: 0, behavior: "smooth" });
@@ -601,15 +838,18 @@
       port = browser.runtime.connectNative(NATIVE_APP);
       port.onMessage.addListener((msg) => {
         if (!msg || !msg.reqId) return;
-        let payload;
-        try {
-          payload = handleCommand(msg);
-        } catch (e) {
-          payload = { error: String(e) };
-        }
-        try {
-          port.postMessage({ reqId: msg.reqId, payload });
-        } catch (_) {}
+        Promise.resolve()
+          .then(() => handleCommand(msg))
+          .then((payload) => {
+            try {
+              port.postMessage({ reqId: msg.reqId, payload });
+            } catch (_) {}
+          })
+          .catch((e) => {
+            try {
+              port.postMessage({ reqId: msg.reqId, payload: { error: String(e) } });
+            } catch (_) {}
+          });
       });
       port.onDisconnect.addListener(() => {
         port = null;

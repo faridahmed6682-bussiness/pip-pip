@@ -1,11 +1,16 @@
 package com.example.engine
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.util.Base64
 import android.util.Log
 import com.example.data.BrowserSettings
 import com.example.data.FilteringMode
 import com.example.data.WebRtcPolicy
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.mozilla.geckoview.ContentBlocking
@@ -14,10 +19,14 @@ import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoRuntimeSettings
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoSessionSettings
+import org.mozilla.geckoview.GeckoView
 import org.mozilla.geckoview.StorageController
 import org.mozilla.geckoview.WebExtension
+import java.io.ByteArrayOutputStream
+import java.lang.ref.WeakReference
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.resume
 
 /**
  * Manages the process-wide Mozilla GeckoView engine, built-in Tracking Protection,
@@ -37,6 +46,7 @@ object GeckoEngine {
     private var bridgeExtension: WebExtension? = null
 
     private val sessionPorts = ConcurrentHashMap<GeckoSession, WebExtension.Port>()
+    private val sessionViews = ConcurrentHashMap<GeckoSession, WeakReference<GeckoView>>()
     private val pendingRequests = ConcurrentHashMap<String, CompletableDeferred<JSONObject>>()
     private val pendingSessionAttachments = ConcurrentHashMap.newKeySet<GeckoSession>()
 
@@ -147,8 +157,63 @@ object GeckoEngine {
         }
     }
 
+    fun registerView(session: GeckoSession, view: GeckoView) {
+        sessionViews[session] = WeakReference(view)
+    }
+
+    fun unregisterView(view: GeckoView) {
+        sessionViews.entries.removeIf { it.value.get() === view || it.value.get() == null }
+    }
+
+    /**
+     * Captures a scaled-down JPEG screenshot of the active GeckoView viewport on the Main thread
+     * for hybrid vision fallback when DOM-only navigation gets stuck or occluded.
+     */
+    suspend fun captureViewportJpegBase64(
+        session: GeckoSession,
+        scale: Float = 0.5f,
+        jpegQuality: Int = 60,
+        timeoutMs: Long = 2500L
+    ): String? {
+        val view = sessionViews[session]?.get() ?: return null
+        val rawBitmap: Bitmap = withContext(Dispatchers.Main.immediate) {
+            withTimeoutOrNull(timeoutMs) {
+                suspendCancellableCoroutine<Bitmap?> { cont ->
+                    runCatching {
+                        view.capturePixels().accept(
+                            { bmp -> if (cont.isActive) cont.resume(bmp) },
+                            { _ -> if (cont.isActive) cont.resume(null) }
+                        )
+                    }.onFailure {
+                        if (cont.isActive) cont.resume(null)
+                    }
+                }
+            }
+        } ?: return null
+
+        return withContext(Dispatchers.Default) {
+            runCatching {
+                val safeScale = scale.coerceIn(0.25f, 1.0f)
+                val targetW = (rawBitmap.width * safeScale).toInt().coerceAtLeast(1)
+                val targetH = (rawBitmap.height * safeScale).toInt().coerceAtLeast(1)
+                val scaled = if (safeScale < 0.99f && rawBitmap.width > 1 && rawBitmap.height > 1) {
+                    Bitmap.createScaledBitmap(rawBitmap, targetW, targetH, true).also {
+                        if (it !== rawBitmap) rawBitmap.recycle()
+                    }
+                } else {
+                    rawBitmap
+                }
+                val out = ByteArrayOutputStream()
+                scaled.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(35, 85), out)
+                scaled.recycle()
+                Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+            }.getOrNull()
+        }
+    }
+
     fun detachSession(session: GeckoSession) {
         pendingSessionAttachments.remove(session)
+        sessionViews.remove(session)
         sessionPorts.remove(session)?.disconnect()
         runCatching { session.close() }
     }

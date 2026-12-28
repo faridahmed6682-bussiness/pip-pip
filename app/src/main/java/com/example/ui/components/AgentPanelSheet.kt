@@ -31,11 +31,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.Article
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DocumentScanner
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PanTool
+import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Translate
@@ -69,7 +74,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.agent.AgentPlanStep
 import com.example.agent.AgentSafetyGuard
+import com.example.agent.AgentTaskCheckpoint
 import com.example.ui.theme.SafeGreen
 import com.example.ui.theme.ShieldRed
 import com.example.ui.theme.WarningAmber
@@ -103,13 +110,19 @@ fun AgentPanelOverlay(
     currentStep: Int,
     captchaHandover: Boolean,
     pendingApproval: PendingAgentApproval?,
+    planSteps: List<AgentPlanStep> = emptyList(),
+    resumableCheckpoint: AgentTaskCheckpoint? = null,
     onRunGoal: (String) -> Unit,
     onStop: () -> Unit,
     onResumeAfterCaptcha: () -> Unit,
+    onResumeSavedTask: () -> Unit = {},
+    onDismissSavedTask: () -> Unit = {},
     onApprovePending: () -> Unit,
     onDenyPending: () -> Unit,
     onQuickSnapshot: () -> Unit,
+    onQuickReadPage: () -> Unit = {},
     onQuickScroll: (String) -> Unit,
+    onOpenKeys: () -> Unit = {},
     onClose: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -201,6 +214,10 @@ fun AgentPanelOverlay(
                     Text(stringResource(R.string.agent_stop), style = MaterialTheme.typography.labelLarge)
                 }
 
+                IconButton(onClick = onOpenKeys, modifier = Modifier.testTag("agent_keys_button")) {
+                    Icon(Icons.Default.Key, contentDescription = "Configure AI provider keys")
+                }
+
                 IconButton(onClick = onClose, modifier = Modifier.testTag("agent_close_button")) {
                     Icon(Icons.Default.Close, contentDescription = "Close panel")
                 }
@@ -214,6 +231,107 @@ fun AgentPanelOverlay(
                         .height(2.5.dp),
                     color = SafeGreen
                 )
+            }
+
+            // Hayate durable task checkpoint resume banner
+            if (!isRunning && !captchaHandover && pendingApproval == null && resumableCheckpoint != null) {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                        .testTag("agent_resume_banner"),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.History,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Saved task • Step ${resumableCheckpoint.currentStep}/${resumableCheckpoint.maxSteps}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = resumableCheckpoint.goal,
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 1,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                        }
+                        Button(
+                            onClick = onResumeSavedTask,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.testTag("agent_resume_saved_button")
+                        ) {
+                            Text("Resume", style = MaterialTheme.typography.labelMedium)
+                        }
+                        IconButton(
+                            onClick = onDismissSavedTask,
+                            modifier = Modifier.testTag("agent_dismiss_saved_button")
+                        ) {
+                            Icon(Icons.Default.Close, contentDescription = "Dismiss saved task", modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+            }
+
+            // Nanobrowser Planner checklist strip
+            if (planSteps.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                        .testTag("agent_plan_strip"),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    planSteps.forEach { step ->
+                        val tint = when (step.status) {
+                            AgentPlanStep.Status.DONE -> SafeGreen
+                            AgentPlanStep.Status.ACTIVE -> MaterialTheme.colorScheme.primary
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                        val icon = when (step.status) {
+                            AgentPlanStep.Status.DONE -> Icons.Default.CheckCircle
+                            else -> Icons.Default.RadioButtonUnchecked
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (step.status == AgentPlanStep.Status.ACTIVE) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainer
+                            }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(13.dp))
+                                Text(
+                                    text = "${step.index + 1}. ${step.title}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = tint,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
             }
 
             // CAPTCHA Hand-over banner
@@ -318,6 +436,12 @@ fun AgentPanelOverlay(
                     modifier = Modifier.testTag("agent_snapshot_chip")
                 )
                 AssistChip(
+                    onClick = onQuickReadPage,
+                    label = { Text("Read Page") },
+                    leadingIcon = { Icon(Icons.Default.Article, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                    modifier = Modifier.testTag("agent_read_page_chip")
+                )
+                AssistChip(
                     onClick = { onQuickScroll("up") },
                     label = { Text("Up") },
                     leadingIcon = { Icon(Icons.Default.ArrowUpward, contentDescription = null, modifier = Modifier.size(15.dp)) }
@@ -368,7 +492,7 @@ fun AgentPanelOverlay(
                                 Icon(Icons.Default.Security, contentDescription = null, tint = SafeGreen, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = "Built-in MV3 Agent ready. Passwords, OTPs, and card fields are never read or typed. CAPTCHAs pause for you, and pay/send/delete actions always show an approval card. Requests route through your server-side proxy (no keys in APK).",
+                                    text = "Built-in MV3 Agent ready. Passwords, OTPs, and card fields are never read or typed. CAPTCHAs pause for you, and pay/send/delete actions always show an approval card. Tap the key icon above to manage encrypted Gemini, Groq & OpenRouter keys with auto fallback.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )

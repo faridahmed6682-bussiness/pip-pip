@@ -47,6 +47,7 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.BrowserSettings
 import com.example.data.InternalUrls
+import com.example.data.MascotAnimationMode
 import com.example.data.SearchEngine
 import com.example.data.ThemeMode
 import com.example.data.WebRtcPolicy
@@ -69,11 +70,16 @@ fun SettingsScreen(
     onSetPinExtensionsButton: (Boolean) -> Unit,
     onClearAllBrowsingData: () -> Unit,
     onNavigate: (String) -> Unit,
+    onSetMascotAnimationMode: (MascotAnimationMode) -> Unit = {},
+    onSetBlockPopups: (Boolean) -> Unit = {},
+    aiKeyCount: Int = 0,
+    aiRoutingLabel: String = "Auto (By Task)",
     modifier: Modifier = Modifier
 ) {
     var showWebRtcDialog by remember { mutableStateOf(false) }
     var showSearchDialog by remember { mutableStateOf(false) }
     var showThemeDialog by remember { mutableStateOf(false) }
+    var showMascotDialog by remember { mutableStateOf(false) }
     var showClearConfirm by remember { mutableStateOf(false) }
 
     Box(
@@ -94,6 +100,18 @@ fun SettingsScreen(
                     Icon(Icons.Default.Settings, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(stringResource(R.string.settings_title), style = MaterialTheme.typography.headlineSmall)
+                }
+            }
+
+            // AI Agent & BYOK Providers
+            item {
+                SettingsSection(title = "AI agent & fallback") {
+                    ClickableSettingRow(
+                        title = "AI Providers & API Keys",
+                        subtitle = "$aiKeyCount/3 keys saved • $aiRoutingLabel — Gemini 3.5 Flash Lite, Hydrogen, Helium, Groq & OpenRouter free fallback.",
+                        onClick = { onNavigate(InternalUrls.AI_PROVIDERS) },
+                        tag = "settings_ai_providers"
+                    )
                 }
             }
 
@@ -126,6 +144,13 @@ fun SettingsScreen(
                         subtitle = "Defaults typed domains to encrypted HTTPS connections.",
                         checked = settings.httpsOnly,
                         onCheckedChange = onSetHttpsOnly
+                    )
+                    HorizontalDivider()
+                    ToggleSettingRow(
+                        title = "Block pop-ups",
+                        subtitle = "Prevents sites from automatically opening unwanted popup tabs.",
+                        checked = settings.blockPopups,
+                        onCheckedChange = onSetBlockPopups
                     )
                     HorizontalDivider()
                     ToggleSettingRow(
@@ -197,12 +222,26 @@ fun SettingsScreen(
                         checked = settings.pinExtensionsButton,
                         onCheckedChange = onSetPinExtensionsButton
                     )
+                    HorizontalDivider()
+                    ClickableSettingRow(
+                        title = "Mascot Animation",
+                        subtitle = "${settings.mascotAnimationMode.label} — ${settings.mascotAnimationMode.description}",
+                        onClick = { showMascotDialog = true },
+                        tag = "settings_mascot_animation"
+                    )
                 }
             }
 
             // Downloads & Advanced
             item {
                 SettingsSection(title = "Downloads & advanced") {
+                    ClickableSettingRow(
+                        title = "Downloads",
+                        subtitle = "View completed and active downloads (chrome://downloads).",
+                        onClick = { onNavigate(InternalUrls.DOWNLOADS) },
+                        tag = "settings_downloads"
+                    )
+                    HorizontalDivider()
                     ToggleSettingRow(
                         title = "External download manager",
                         subtitle = "Hand off downloads to external Android download apps.",
@@ -235,7 +274,7 @@ fun SettingsScreen(
                         Column {
                             Text("Pip Pip v1.0.0", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                "Licensed under GPL-2.0. Built on open-source Chromium & Vanadium foundations with credit to Titanium Browser contributors. All AI keys remain server-side.",
+                                "Licensed under GPL-2.0. Built on open-source Chromium & Vanadium foundations with credit to Titanium Browser contributors. Your AI keys stay encrypted on-device with Android Keystore.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -362,6 +401,50 @@ fun SettingsScreen(
             },
             confirmButton = {
                 TextButton(onClick = { showThemeDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
+    if (showMascotDialog) {
+        AlertDialog(
+            onDismissRequest = { showMascotDialog = false },
+            title = { Text("Mascot Animation") },
+            text = {
+                Column {
+                    MascotAnimationMode.entries.forEach { mode ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clickable {
+                                    onSetMascotAnimationMode(mode)
+                                    showMascotDialog = false
+                                }
+                                .padding(vertical = 6.dp)
+                                .testTag("settings_mascot_${mode.name.lowercase()}"),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = settings.mascotAnimationMode == mode,
+                                onClick = {
+                                    onSetMascotAnimationMode(mode)
+                                    showMascotDialog = false
+                                }
+                            )
+                            Column(modifier = Modifier.padding(start = 6.dp)) {
+                                Text(mode.label, style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    mode.description,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showMascotDialog = false }) { Text("Close") }
             }
         )
     }

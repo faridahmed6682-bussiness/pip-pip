@@ -11,22 +11,33 @@ import com.example.data.BrowserFlag
 import com.example.data.BrowserSettings
 import com.example.data.BrowserStore
 import com.example.data.BrowserTab
+import com.example.data.CompanionLogic
 import com.example.data.ConsoleLogEntry
 import com.example.data.DefaultData
+import com.example.data.DownloadRecord
 import com.example.data.FilteringMode
 import com.example.data.HistoryItem
 import com.example.data.InternalUrls
+import com.example.data.MascotAnimationMode
 import com.example.data.NetworkLogEntry
+import com.example.data.OfflineQueueItem
 import com.example.data.SearchEngine
 import com.example.data.ThemeMode
 import com.example.data.WebRtcPolicy
 import com.example.agent.AgentBackendClient
+import com.example.agent.AgentBatchItem
 import com.example.agent.AgentGeckoBridge
+import com.example.agent.AgentKeySnapshot
+import com.example.agent.AgentKeyVault
 import com.example.agent.AgentLoopGuard
+import com.example.agent.AgentPlanStep
 import com.example.agent.AgentSafetyGuard
 import com.example.agent.AgentStepAction
+import com.example.agent.AgentTaskCheckpoint
+import com.example.agent.AiProvider
 import com.example.agent.DomActionStatus
 import com.example.agent.PageDomSnapshot
+import com.example.agent.ReadablePageContent
 import com.example.engine.ContentBlocker
 import com.example.engine.ExtensionInstaller
 import com.example.engine.GeckoEngine
@@ -72,7 +83,22 @@ data class BrowserUiState(
     val agentStep: Int = 0,
     val agentMessages: List<AgentChatMessage> = emptyList(),
     val agentCaptchaHandover: Boolean = false,
-    val agentPendingApproval: PendingAgentApproval? = null
+    val agentPendingApproval: PendingAgentApproval? = null,
+    val agentPlanSteps: List<AgentPlanStep> = emptyList(),
+    val agentResumableCheckpoint: AgentTaskCheckpoint? = null,
+    // Companion, offline queue, reader mode & download manager state
+    val isOffline: Boolean = false,
+    val offlineQueue: List<OfflineQueueItem> = emptyList(),
+    val downloads: List<DownloadRecord> = emptyList(),
+    val showReaderMode: Boolean = false,
+    val readerLoading: Boolean = false,
+    val readerContent: ReadablePageContent? = null,
+    val downloadReactionFileName: String? = null,
+    // BYOK AI provider key config (encrypted on-device via AgentKeyVault)
+    val aiKeyConfig: AgentKeySnapshot = AgentKeySnapshot(),
+    val aiTestingProvider: AiProvider? = null,
+    val aiTestStatus: String? = null,
+    val aiTestSucceeded: Boolean? = null
 ) {
     val activeTab: BrowserTab
         get() = tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
@@ -127,6 +153,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             val history = store.loadHistory()
             val extensions = store.loadExtensions()
             val flags = store.loadFlags()
+            val savedCheckpoint = store.loadAgentCheckpoint()?.takeIf { it.canResume }
+            val offlineQueue = store.loadOfflineQueue()
+            val downloads = store.loadDownloads()
+            val aiKeyConfig = AgentKeyVault.load(application.applicationContext)
 
             val syncedSettings = settings.copy(
                 bottomToolbar = flags.firstOrNull { it.id == "android-bottom-bar" }?.enabled ?: settings.bottomToolbar,
@@ -142,6 +172,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     history = history,
                     extensions = extensions,
                     flags = flags,
+                    offlineQueue = offlineQueue,
+                    downloads = downloads,
+                    aiKeyConfig = aiKeyConfig,
+                    agentResumableCheckpoint = savedCheckpoint,
+                    agentPlanSteps = savedCheckpoint?.plan.orEmpty(),
                     initialized = true
                 )
             }
@@ -210,8 +245,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             InternalUrls.CHROME_URLS -> "Chrome URLs"
             InternalUrls.FLAGS -> "Experiments"
             InternalUrls.SETTINGS -> "Settings"
+            InternalUrls.AI_PROVIDERS -> "AI Providers"
             InternalUrls.BOOKMARKS -> "Bookmarks"
             InternalUrls.HISTORY -> "History"
+            InternalUrls.DOWNLOADS -> "Downloads"
             InternalUrls.TASK_MANAGER -> "Task manager"
             InternalUrls.DEVTOOLS -> "Developer tools"
             else -> ContentBlocker.extractHost(url).ifEmpty { url }
@@ -558,6 +595,163 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun setJavaScriptOptimizer(enabled: Boolean) = updateSettings { it.copy(javaScriptOptimizer = enabled) }
     fun setDeveloperMode(enabled: Boolean) = updateSettings { it.copy(developerMode = enabled) }
     fun setPinExtensionsButton(enabled: Boolean) = updateSettings { it.copy(pinExtensionsButton = enabled) }
+    fun setMascotAnimationMode(mode: MascotAnimationMode) = updateSettings { it.copy(mascotAnimationMode = mode) }
+    fun setBlockPopups(enabled: Boolean) = updateSettings { it.copy(blockPopups = enabled) }
+
+    // --- Offline Companion Queue & Connectivity Auto-Load ---
+    fun setConnectivityStatus(offline: Boolean) {
+        val wasOffline = _uiState.value.isOffline
+        if (wasOffline == offline) return
+        _uiState.update { it.copy(isOffline = offline) }
+        if (wasOffline && !offline) {
+            autoLoadPendingOfflineQueue()
+        }
+    }
+
+    private fun autoLoadPendingOfflineQueue() {
+        val currentQueue = _uiState.value.offlineQueue
+        val (next, remaining) = CompanionLogic.popNextOfflineItem(currentQueue)
+        if (next != null) {
+            viewModelScope.launch { store.saveOfflineQueue(remaining) }
+            _uiState.update {
+                it.copy(
+                    offlineQueue = remaining,
+                    snackbarMessage = if (remaining.isEmpty()) {
+                        "Back online — opening ${next.title}"
+                    } else {
+                        "Back online — opening ${next.title} (${remaining.size} more queued)"
+                    }
+                )
+            }
+            navigate(next.resolvedUrl)
+        } else if (!InternalUrls.isInternal(_uiState.value.activeTab.url)) {
+            showMessage("Back online! Tap Retry to refresh if needed.")
+        }
+    }
+
+    fun queueOfflineInput(rawInput: String) {
+        val clean = rawInput.trim()
+        if (clean.isEmpty()) return
+        val resolved = resolveInputToUrl(clean)
+        val title = if (clean.startsWith("http")) {
+            ContentBlocker.extractHost(resolved).ifBlank { clean }
+        } else {
+            clean
+        }
+        val updated = CompanionLogic.addOfflineItem(
+            queue = _uiState.value.offlineQueue,
+            input = clean,
+            resolvedUrl = resolved,
+            title = title
+        )
+        viewModelScope.launch { store.saveOfflineQueue(updated) }
+        _uiState.update {
+            it.copy(
+                offlineQueue = updated,
+                snackbarMessage = "Saved \"$title\" for when you're back online"
+            )
+        }
+    }
+
+    fun removeOfflineQueueItem(id: String) {
+        val updated = _uiState.value.offlineQueue.filterNot { it.id == id }
+        viewModelScope.launch { store.saveOfflineQueue(updated) }
+        _uiState.update { it.copy(offlineQueue = updated) }
+    }
+
+    fun openOfflineQueueItem(id: String) {
+        val item = _uiState.value.offlineQueue.firstOrNull { it.id == id } ?: return
+        val remaining = _uiState.value.offlineQueue.filterNot { it.id == id }
+        viewModelScope.launch { store.saveOfflineQueue(remaining) }
+        _uiState.update { it.copy(offlineQueue = remaining) }
+        navigate(item.resolvedUrl)
+    }
+
+    // --- Download Manager & Mascot Completion Reactions ---
+    fun recordDownloadStarted(
+        downloadManagerId: Long,
+        fileName: String,
+        url: String,
+        mimeType: String
+    ) {
+        val record = DownloadRecord(
+            downloadManagerId = downloadManagerId,
+            fileName = fileName,
+            url = url,
+            mimeType = mimeType
+        )
+        val updated = (listOf(record) + _uiState.value.downloads).take(100)
+        viewModelScope.launch { store.saveDownloads(updated) }
+        _uiState.update {
+            it.copy(
+                downloads = updated,
+                snackbarMessage = "Downloading $fileName"
+            )
+        }
+    }
+
+    fun markDownloadComplete(downloadManagerId: Long, succeeded: Boolean) {
+        val (matched, updated) = CompanionLogic.updateDownloadStatus(
+            records = _uiState.value.downloads,
+            downloadManagerId = downloadManagerId,
+            succeeded = succeeded
+        )
+        if (matched == null) return
+        viewModelScope.launch { store.saveDownloads(updated) }
+        _uiState.update {
+            it.copy(
+                downloads = updated,
+                downloadReactionFileName = if (succeeded) matched.fileName else null,
+                snackbarMessage = if (!succeeded) "Download failed: ${matched.fileName}" else it.snackbarMessage
+            )
+        }
+    }
+
+    fun dismissDownloadReaction() {
+        _uiState.update { it.copy(downloadReactionFileName = null) }
+    }
+
+    fun deleteDownloadRecord(id: String) {
+        val updated = _uiState.value.downloads.filterNot { it.id == id }
+        viewModelScope.launch { store.saveDownloads(updated) }
+        _uiState.update { it.copy(downloads = updated) }
+    }
+
+    fun clearDownloads() {
+        viewModelScope.launch { store.saveDownloads(emptyList()) }
+        _uiState.update { it.copy(downloads = emptyList(), snackbarMessage = "Cleared download list") }
+    }
+
+    // --- Reader Mode (reuses existing Readability extractor) ---
+    fun openReaderMode() {
+        val session = getActiveSession()
+        val tab = _uiState.value.activeTab
+        if (session == null || InternalUrls.isInternal(tab.url)) {
+            showMessage("Open a web article first to use Reader Mode.")
+            return
+        }
+        _uiState.update {
+            it.copy(
+                showReaderMode = true,
+                readerLoading = true,
+                readerContent = null,
+                showMenu = false
+            )
+        }
+        viewModelScope.launch {
+            val content = AgentGeckoBridge.readPageClean(session)
+            _uiState.update {
+                it.copy(
+                    readerLoading = false,
+                    readerContent = content
+                )
+            }
+        }
+    }
+
+    fun closeReaderMode() {
+        _uiState.update { it.copy(showReaderMode = false) }
+    }
 
     private fun updateSettings(transform: (BrowserSettings) -> BrowserSettings) {
         _uiState.update { state ->
@@ -789,11 +983,68 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private var pendingApprovalSnapshot: PageDomSnapshot? = null
     private var activeAgentGoal: String = ""
     private var activeAgentHistory = mutableListOf<String>()
+    private var activeAgentPlan: List<AgentPlanStep> = emptyList()
+    private var activeExtractedText: String = ""
+    private var requestVisionNextStep: Boolean = false
     private val loopGuard = AgentLoopGuard()
 
     private sealed interface AgentActionResult {
         data object PausedOrBlocked : AgentActionResult
-        data class Executed(val verification: AgentSafetyGuard.ActionVerification) : AgentActionResult
+        data class Executed(
+            val verification: AgentSafetyGuard.ActionVerification,
+            val needsVisionRetry: Boolean = false
+        ) : AgentActionResult
+    }
+
+    private fun persistAgentCheckpoint(status: AgentTaskCheckpoint.Status, step: Int = _uiState.value.agentStep) {
+        if (activeAgentGoal.isBlank()) return
+        val cp = AgentTaskCheckpoint(
+            goal = activeAgentGoal,
+            currentStep = step,
+            maxSteps = AgentSafetyGuard.MAX_AGENT_STEPS,
+            status = status,
+            plan = activeAgentPlan,
+            history = activeAgentHistory.takeLast(12),
+            lastUrl = _uiState.value.activeTab.url,
+            updatedAt = System.currentTimeMillis()
+        )
+        viewModelScope.launch {
+            store.saveAgentCheckpoint(cp)
+        }
+        _uiState.update {
+            it.copy(agentResumableCheckpoint = if (cp.canResume) cp else null)
+        }
+    }
+
+    fun dismissSavedAgentTask() {
+        viewModelScope.launch { store.clearAgentCheckpoint() }
+        _uiState.update { it.copy(agentResumableCheckpoint = null, agentPlanSteps = emptyList()) }
+    }
+
+    fun resumeSavedAgentTask() {
+        val cp = _uiState.value.agentResumableCheckpoint ?: return
+        agentJob?.cancel()
+        activeAgentGoal = cp.goal
+        activeAgentHistory = cp.history.toMutableList()
+        activeAgentPlan = cp.plan
+        activeExtractedText = ""
+        requestVisionNextStep = false
+        loopGuard.reset()
+        pendingApprovalAction = null
+        pendingApprovalSnapshot = null
+        _uiState.update {
+            it.copy(
+                agentRunning = true,
+                agentStep = cp.currentStep,
+                agentPlanSteps = cp.plan,
+                agentResumableCheckpoint = null,
+                agentCaptchaHandover = false,
+                agentPendingApproval = null
+            )
+        }
+        appendAgentMessage("system", "Resuming saved task: ${cp.goal}", badge = "RESUME")
+        val next = (cp.currentStep + 1).coerceIn(1, AgentSafetyGuard.MAX_AGENT_STEPS)
+        launchAgentLoop(startStep = next)
     }
 
     fun toggleAgentPanel() {
@@ -802,6 +1053,64 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun setShowAgentPanel(show: Boolean) {
         _uiState.update { it.copy(showAgentPanel = show) }
+    }
+
+    fun saveAiKeyConfig(snapshot: AgentKeySnapshot) {
+        val ctx = getApplication<Application>().applicationContext
+        viewModelScope.launch {
+            AgentKeyVault.save(ctx, snapshot)
+            _uiState.update {
+                it.copy(
+                    aiKeyConfig = snapshot,
+                    snackbarMessage = "Saved AI keys securely (${snapshot.configuredCount()}/3 configured)"
+                )
+            }
+        }
+    }
+
+    fun clearAllAiKeys() {
+        val ctx = getApplication<Application>().applicationContext
+        viewModelScope.launch {
+            AgentKeyVault.clearAll(ctx)
+            _uiState.update {
+                it.copy(
+                    aiKeyConfig = AgentKeySnapshot(),
+                    aiTestStatus = null,
+                    aiTestSucceeded = null,
+                    snackbarMessage = "Cleared all saved AI API keys"
+                )
+            }
+        }
+    }
+
+    fun testAiProvider(provider: AiProvider, key: String, customModel: String) {
+        _uiState.update {
+            it.copy(
+                aiTestingProvider = provider,
+                aiTestStatus = null,
+                aiTestSucceeded = null
+            )
+        }
+        viewModelScope.launch {
+            val result = AgentBackendClient.testProviderConnection(
+                provider = provider,
+                apiKey = key,
+                customModel = customModel
+            )
+            _uiState.update {
+                it.copy(
+                    aiTestingProvider = null,
+                    aiTestSucceeded = result.isSuccess,
+                    aiTestStatus = result.getOrElse { err ->
+                        err.message ?: "${provider.label} connection failed."
+                    }
+                )
+            }
+        }
+    }
+
+    fun dismissAiTestStatus() {
+        _uiState.update { it.copy(aiTestStatus = null, aiTestSucceeded = null) }
     }
 
     private fun appendAgentMessage(role: String, text: String, badge: String = "") {
@@ -815,7 +1124,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         agentJob = null
         pendingApprovalAction = null
         pendingApprovalSnapshot = null
+        requestVisionNextStep = false
         loopGuard.reset()
+        if (activeAgentGoal.isNotBlank() && _uiState.value.agentStep > 0) {
+            persistAgentCheckpoint(AgentTaskCheckpoint.Status.PAUSED)
+        }
         _uiState.update {
             it.copy(
                 agentRunning = false,
@@ -823,7 +1136,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 agentPendingApproval = null
             )
         }
-        appendAgentMessage("system", "Agent stopped.", badge = "STOPPED")
+        appendAgentMessage("system", "Agent stopped. Task checkpoint saved.", badge = "STOPPED")
     }
 
     fun quickAgentSnapshot() {
@@ -849,6 +1162,27 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 "Captured ${snap.elements.size} interactive elements on ${snap.title.ifBlank { snap.url }}.\n" +
                     "Redacted sensitive fields: $redacted • Approval-gated actions: $approvalFlagged.",
                 badge = "DOM SNAPSHOT"
+            )
+        }
+    }
+
+    fun quickAgentReadPage() {
+        val session = getActiveSession()
+        if (session == null || InternalUrls.isInternal(_uiState.value.activeTab.url)) {
+            appendAgentMessage("system", "Open an HTTP/HTTPS web page first to extract readable text.")
+            return
+        }
+        viewModelScope.launch {
+            val readable = AgentGeckoBridge.readPageClean(session)
+            if (readable == null) {
+                appendAgentMessage("system", "Could not extract readable content from this page.")
+                return@launch
+            }
+            activeExtractedText = readable.text
+            appendAgentMessage(
+                "agent",
+                "${readable.title.ifBlank { readable.url }} (${readable.chars} chars)\n\n${readable.text.take(650)}",
+                badge = "READ PAGE"
             )
         }
     }
@@ -881,6 +1215,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         agentJob?.cancel()
         activeAgentGoal = normalizedGoal
         activeAgentHistory.clear()
+        activeAgentPlan = emptyList()
+        activeExtractedText = ""
+        requestVisionNextStep = false
         loopGuard.reset()
         pendingApprovalAction = null
         pendingApprovalSnapshot = null
@@ -889,10 +1226,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             it.copy(
                 agentRunning = true,
                 agentStep = 0,
+                agentPlanSteps = emptyList(),
+                agentResumableCheckpoint = null,
                 agentCaptchaHandover = false,
                 agentPendingApproval = null
             )
         }
+        persistAgentCheckpoint(AgentTaskCheckpoint.Status.RUNNING, step = 0)
         launchAgentLoop(startStep = 1)
     }
 
@@ -978,6 +1318,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     } ?: PageDomSnapshot(tab.url, tab.title, false, emptyList(), "")
 
                     if (snapshot.captchaDetected) {
+                        persistAgentCheckpoint(AgentTaskCheckpoint.Status.PAUSED, step = step)
                         _uiState.update { it.copy(agentRunning = false, agentCaptchaHandover = true) }
                         appendAgentMessage(
                             "safety",
@@ -987,39 +1328,92 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         return@launch
                     }
 
+                    // Hybrid vision fallback: only capture scaled Set-of-Marks screenshot when needed
+                    var visionBase64: String? = null
+                    if (requestVisionNextStep && session != null && !InternalUrls.isInternal(tab.url)) {
+                        requestVisionNextStep = false
+                        AgentGeckoBridge.setOverlayMarks(session, true)
+                        delay(80L)
+                        visionBase64 = GeckoEngine.captureViewportJpegBase64(session, scale = 0.5f, jpegQuality = 60)
+                        AgentGeckoBridge.setOverlayMarks(session, false)
+                        if (visionBase64 != null) {
+                            appendAgentMessage("system", "Attached scaled Set-of-Marks screenshot for visual recovery.", badge = "VISION")
+                        }
+                    }
+
+                    val roleMode = if (step == 1 || activeAgentPlan.isEmpty()) "planner" else "navigator"
                     val decision = AgentBackendClient.requestNextAction(
                         goal = activeAgentGoal,
                         stepNumber = step,
                         snapshot = snapshot,
-                        historySummaries = activeAgentHistory
+                        historySummaries = activeAgentHistory,
+                        plan = activeAgentPlan,
+                        extractedPageText = activeExtractedText,
+                        viewportImageJpegBase64 = visionBase64,
+                        roleMode = roleMode,
+                        keyConfig = _uiState.value.aiKeyConfig
                     ).getOrElse { err ->
+                        persistAgentCheckpoint(AgentTaskCheckpoint.Status.PAUSED, step = step)
                         _uiState.update { it.copy(agentRunning = false) }
-                        appendAgentMessage("system", err.message ?: "Agent backend error.", badge = "SERVER PROXY")
+                        appendAgentMessage("system", err.message ?: "Agent backend error.", badge = "AI ROUTER")
                         return@launch
                     }
+                    // Consume one-shot extracted article text after sending once
+                    activeExtractedText = ""
 
-                    val providerBadge = decision.providerUsed.uppercase().ifEmpty { "AGENT" }
+                    // Update Nanobrowser Planner checklist if provided
+                    if (decision.plan.isNotEmpty()) {
+                        val activeIdx = decision.activePlanIndex.coerceAtLeast(0)
+                        activeAgentPlan = AgentTaskCheckpoint.buildPlan(decision.plan, activeIdx)
+                        _uiState.update { it.copy(agentPlanSteps = activeAgentPlan) }
+                    } else if (decision.activePlanIndex >= 0 && activeAgentPlan.isNotEmpty()) {
+                        activeAgentPlan = AgentTaskCheckpoint.buildPlan(
+                            activeAgentPlan.map { it.title },
+                            decision.activePlanIndex
+                        )
+                        _uiState.update { it.copy(agentPlanSteps = activeAgentPlan) }
+                    }
+
+                    if (decision.requestVisionNext) {
+                        requestVisionNextStep = true
+                    }
+
+                    val providerLabel = decision.providerUsed.uppercase().ifEmpty { "AGENT" }
+                    val modelShort = decision.modelUsed.substringAfterLast('/').removeSuffix(":free").take(22)
+                    val providerBadge = if (modelShort.isNotEmpty()) "$providerLabel · $modelShort" else providerLabel
                     if (decision.thought.isNotBlank()) {
                         appendAgentMessage("agent", decision.thought, badge = "$providerBadge • $step/${AgentSafetyGuard.MAX_AGENT_STEPS}")
                     }
 
                     when (decision.action) {
                         "done" -> {
-                            _uiState.update { it.copy(agentRunning = false) }
+                            activeAgentPlan = activeAgentPlan.map { it.copy(status = AgentPlanStep.Status.DONE) }
+                            viewModelScope.launch { store.clearAgentCheckpoint() }
+                            _uiState.update {
+                                it.copy(
+                                    agentRunning = false,
+                                    agentPlanSteps = activeAgentPlan,
+                                    agentResumableCheckpoint = null
+                                )
+                            }
                             return@launch
                         }
                         "handoff" -> {
+                            persistAgentCheckpoint(AgentTaskCheckpoint.Status.PAUSED, step = step)
                             _uiState.update { it.copy(agentRunning = false, agentCaptchaHandover = true) }
                             return@launch
                         }
                         else -> {
                             when (val result = executeAgentAction(decision, snapshot, bypassApproval = false)) {
                                 is AgentActionResult.PausedOrBlocked -> {
-                                    // Paused on approval card or blocked safely
+                                    persistAgentCheckpoint(AgentTaskCheckpoint.Status.PAUSED, step = step)
                                     return@launch
                                 }
                                 is AgentActionResult.Executed -> {
                                     val verification = result.verification
+                                    if (result.needsVisionRetry || !verification.changed) {
+                                        requestVisionNextStep = true
+                                    }
                                     appendAgentMessage(
                                         role = if (verification.changed) "system" else "safety",
                                         text = verification.summary,
@@ -1027,8 +1421,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                                     )
                                     val statusTag = if (verification.changed) "OK" else "NO_CHANGE"
                                     activeAgentHistory.add(
-                                        "${decision.action}(${decision.targetId},${decision.direction},${decision.url.take(40)}) -> $statusTag: ${verification.summary}"
+                                        "${decision.action}(${decision.targetId},${decision.key.ifBlank { decision.direction }},${decision.url.take(40)}) -> $statusTag: ${verification.summary}"
                                     )
+                                    persistAgentCheckpoint(AgentTaskCheckpoint.Status.RUNNING, step = step)
                                     when (
                                         val verdict = loopGuard.record(
                                             action = decision.action,
@@ -1040,11 +1435,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                                         )
                                     ) {
                                         is AgentLoopGuard.Verdict.Stop -> {
+                                            persistAgentCheckpoint(AgentTaskCheckpoint.Status.STOPPED, step = step)
                                             _uiState.update { it.copy(agentRunning = false) }
                                             appendAgentMessage("safety", verdict.message, badge = "LOOP GUARD")
                                             return@launch
                                         }
                                         is AgentLoopGuard.Verdict.Warn -> {
+                                            requestVisionNextStep = true
                                             appendAgentMessage("safety", verdict.message, badge = "LOOP WARN")
                                             activeAgentHistory.add("LOOP_WARNING: ${verdict.message}")
                                         }
@@ -1055,6 +1452,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         }
                     }
                 }
+                persistAgentCheckpoint(AgentTaskCheckpoint.Status.PAUSED, step = AgentSafetyGuard.MAX_AGENT_STEPS)
                 _uiState.update { it.copy(agentRunning = false) }
                 appendAgentMessage("system", "Stopped after reaching the 25-step limit.", badge = "MAX STEPS")
             } catch (e: CancellationException) {
@@ -1064,6 +1462,55 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private suspend fun executeAgentAction(
+        decision: AgentStepAction,
+        snapshot: PageDomSnapshot?,
+        bypassApproval: Boolean
+    ): AgentActionResult {
+        if (decision.action == "batch" && decision.batch.isNotEmpty()) {
+            var anyChanged = false
+            val summaries = mutableListOf<String>()
+            for ((idx, item) in decision.batch.take(5).withIndex()) {
+                val sub = AgentStepAction(
+                    action = item.action,
+                    targetId = item.targetId,
+                    expectedLabel = item.expectedLabel,
+                    text = item.text,
+                    key = item.key,
+                    direction = item.direction
+                )
+                when (val subRes = executeSingleAgentAction(sub, snapshot, bypassApproval = false)) {
+                    is AgentActionResult.PausedOrBlocked -> {
+                        if (anyChanged) {
+                            appendAgentMessage("system", "Batch stopped safely at item ${idx + 1}: ${summaries.joinToString(" | ")}", badge = "BATCH")
+                        }
+                        return AgentActionResult.PausedOrBlocked
+                    }
+                    is AgentActionResult.Executed -> {
+                        anyChanged = anyChanged || subRes.verification.changed
+                        summaries.add("#${idx + 1} ${item.action}: ${if (subRes.verification.changed) "OK" else "no change"}")
+                        if (!subRes.verification.changed) {
+                            return AgentActionResult.Executed(
+                                AgentSafetyGuard.ActionVerification(
+                                    changed = anyChanged,
+                                    summary = "Batch paused at #${idx + 1}: ${subRes.verification.summary}"
+                                ),
+                                needsVisionRetry = subRes.needsVisionRetry
+                            )
+                        }
+                    }
+                }
+            }
+            return AgentActionResult.Executed(
+                AgentSafetyGuard.ActionVerification(
+                    changed = anyChanged,
+                    summary = "Batch completed (${summaries.joinToString(" • ")})."
+                )
+            )
+        }
+        return executeSingleAgentAction(decision, snapshot, bypassApproval)
+    }
+
+    private suspend fun executeSingleAgentAction(
         decision: AgentStepAction,
         snapshot: PageDomSnapshot?,
         bypassApproval: Boolean
@@ -1104,6 +1551,80 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
 
         return when (decision.action) {
+            "back" -> {
+                goBack()
+                delay(250L)
+                val active = getActiveSession()
+                val afterFp = active?.let { AgentGeckoBridge.waitForDomStable(it, maxWaitMs = 3500L, quietMs = 450L) }
+                AgentActionResult.Executed(AgentSafetyGuard.verifyActionOutcome("navigate", beforeFp, afterFp))
+            }
+            "forward" -> {
+                goForward()
+                delay(250L)
+                val active = getActiveSession()
+                val afterFp = active?.let { AgentGeckoBridge.waitForDomStable(it, maxWaitMs = 3500L, quietMs = 450L) }
+                AgentActionResult.Executed(AgentSafetyGuard.verifyActionOutcome("navigate", beforeFp, afterFp))
+            }
+            "reload" -> {
+                reloadOrStop()
+                delay(250L)
+                val active = getActiveSession()
+                val afterFp = active?.let { AgentGeckoBridge.waitForDomStable(it, maxWaitMs = 4000L, quietMs = 450L) }
+                AgentActionResult.Executed(AgentSafetyGuard.verifyActionOutcome("navigate", beforeFp, afterFp))
+            }
+            "read_page" -> {
+                if (session == null) {
+                    AgentActionResult.Executed(
+                        AgentSafetyGuard.ActionVerification(changed = false, summary = "No active web page to read.")
+                    )
+                } else {
+                    val readable = AgentGeckoBridge.readPageClean(session)
+                    if (readable == null) {
+                        AgentActionResult.Executed(
+                            AgentSafetyGuard.ActionVerification(changed = false, summary = "Could not extract main content.")
+                        )
+                    } else {
+                        activeExtractedText = readable.text
+                        AgentActionResult.Executed(
+                            AgentSafetyGuard.ActionVerification(
+                                changed = true,
+                                summary = "Extracted ${readable.chars} clean chars via Readability."
+                            )
+                        )
+                    }
+                }
+            }
+            "press_key" -> {
+                if (session == null) {
+                    AgentActionResult.PausedOrBlocked
+                } else {
+                    when (val status = AgentGeckoBridge.pressKey(session, decision.key, allowApprovedSubmit = bypassApproval)) {
+                        is DomActionStatus.Success -> {
+                            val afterFp = AgentGeckoBridge.waitForDomStable(session, maxWaitMs = 3000L, quietMs = 420L)
+                            AgentActionResult.Executed(
+                                AgentSafetyGuard.verifyActionOutcome("press_key", beforeFp, afterFp)
+                            )
+                        }
+                        is DomActionStatus.ApprovalRequired -> {
+                            pendingApprovalAction = AgentStepAction(action = "press_key", key = decision.key, text = status.label)
+                            pendingApprovalSnapshot = snapshot
+                            _uiState.update {
+                                it.copy(
+                                    agentRunning = false,
+                                    agentPendingApproval = PendingAgentApproval(
+                                        action = "press_key (${decision.key})",
+                                        targetLabel = status.label,
+                                        category = AgentSafetyGuard.RiskCategory.SEND,
+                                        reason = "Pressing Enter would submit \"${status.label}\"."
+                                    )
+                                )
+                            }
+                            AgentActionResult.PausedOrBlocked
+                        }
+                        else -> handleDomGuardFailure(action = "press_key", targetId = -1, status = status)
+                    }
+                }
+            }
             "navigate" -> {
                 if (!AgentSafetyGuard.isSafeNavigationUrl(decision.url)) {
                     appendAgentMessage("safety", "Blocked unsafe URL scheme: ${decision.url}", badge = "BLOCKED")
@@ -1112,7 +1633,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     navigate(decision.url)
                     delay(300L)
                     val activeSession = getActiveSession()
-                    val afterFp = activeSession?.let { AgentGeckoBridge.waitForDomStable(it, maxWaitMs = 4500L, quietMs = 600L) }
+                    val afterFp = activeSession?.let { AgentGeckoBridge.waitForDomStable(it, maxWaitMs = 4500L, quietMs = 500L) }
                     val verification = AgentSafetyGuard.verifyActionOutcome(
                         action = "navigate",
                         before = beforeFp,
@@ -1131,7 +1652,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                             AgentSafetyGuard.ActionVerification(changed = false, summary = "Scroll command failed.")
                         )
                     } else {
-                        val afterFp = AgentGeckoBridge.waitForDomStable(session, maxWaitMs = 2500L, quietMs = 450L)
+                        val afterFp = AgentGeckoBridge.waitForDomStable(session, maxWaitMs = 2500L, quietMs = 420L)
                         AgentActionResult.Executed(
                             AgentSafetyGuard.verifyActionOutcome(
                                 action = "scroll",
@@ -1156,7 +1677,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         )
                     ) {
                         is DomActionStatus.Success -> {
-                            val afterFp = AgentGeckoBridge.waitForDomStable(session, maxWaitMs = 4000L, quietMs = 550L)
+                            val afterFp = AgentGeckoBridge.waitForDomStable(session, maxWaitMs = 4000L, quietMs = 480L)
                             AgentActionResult.Executed(
                                 AgentSafetyGuard.verifyActionOutcome(
                                     action = "click",
@@ -1189,7 +1710,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         )
                     ) {
                         is DomActionStatus.Success -> {
-                            val afterFp = AgentGeckoBridge.waitForDomStable(session, maxWaitMs = 2200L, quietMs = 450L)
+                            val afterFp = AgentGeckoBridge.waitForDomStable(session, maxWaitMs = 2200L, quietMs = 400L)
                             val afterLen = AgentGeckoBridge.getInputLength(session, decision.targetId)
                             AgentActionResult.Executed(
                                 AgentSafetyGuard.verifyActionOutcome(
@@ -1224,7 +1745,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         )
                     ) {
                         is DomActionStatus.Success -> {
-                            val afterFp = AgentGeckoBridge.waitForDomStable(session, maxWaitMs = 2200L, quietMs = 450L)
+                            val afterFp = AgentGeckoBridge.waitForDomStable(session, maxWaitMs = 2200L, quietMs = 400L)
                             AgentActionResult.Executed(
                                 AgentSafetyGuard.verifyActionOutcome(
                                     action = "select",
@@ -1252,6 +1773,16 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             is DomActionStatus.BlockedSensitive -> {
                 appendAgentMessage("safety", status.reason, badge = "BLOCKED")
                 AgentActionResult.PausedOrBlocked
+            }
+            is DomActionStatus.ApprovalRequired -> {
+                appendAgentMessage("safety", "Approval required before submitting \"${status.label}\".", badge = "APPROVAL")
+                AgentActionResult.PausedOrBlocked
+            }
+            is DomActionStatus.UnsupportedKey -> {
+                appendAgentMessage("safety", "Blocked unsupported key '${status.key}'.", badge = "KEY GUARD")
+                AgentActionResult.Executed(
+                    AgentSafetyGuard.ActionVerification(changed = false, summary = "UNSUPPORTED_KEY: '${status.key}' is not allowed.")
+                )
             }
             is DomActionStatus.StaleSnapshot -> {
                 appendAgentMessage("safety", "Blocked stale $action on #$targetId — DOM changed. Refreshing snapshot.", badge = "STALE REF")
@@ -1281,7 +1812,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     AgentSafetyGuard.ActionVerification(
                         changed = false,
                         summary = "OCCLUDED: element #$targetId is covered by ${status.blocker}. Dismiss the overlay/banner or scroll first."
-                    )
+                    ),
+                    needsVisionRetry = true
                 )
             }
             is DomActionStatus.Disabled -> {
@@ -1308,7 +1840,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     AgentSafetyGuard.ActionVerification(
                         changed = false,
                         summary = "Element #$targetId was not found or is hidden — take a fresh DOM snapshot."
-                    )
+                    ),
+                    needsVisionRetry = true
                 )
             }
             is DomActionStatus.Success -> AgentActionResult.Executed(

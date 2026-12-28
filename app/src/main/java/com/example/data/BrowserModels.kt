@@ -42,6 +42,98 @@ enum class FilteringMode(val level: Int, val label: String, val description: Str
     COMPLETE(3, "Complete", "Aggressive blocking of third-party scripts and beacons.")
 }
 
+enum class MascotAnimationMode(val label: String, val description: String) {
+    ON("On", "Full smooth breathing, blinking, wave, and signal animations."),
+    REDUCED("Reduced", "Subtle low-frequency motion to save battery."),
+    OFF("Off", "Static companion pose with zero background animation overhead.");
+
+    companion object {
+        /**
+         * Resolves the effective animation mode respecting lifecycle visibility and
+         * the Android system reduced-motion setting (animator_duration_scale == 0).
+         */
+        fun resolveEffective(
+            userMode: MascotAnimationMode,
+            isLifecycleStarted: Boolean,
+            systemReducedMotion: Boolean
+        ): MascotAnimationMode {
+            if (!isLifecycleStarted || userMode == OFF) return OFF
+            if (systemReducedMotion && userMode == ON) return REDUCED
+            return userMode
+        }
+    }
+}
+
+enum class DownloadStatus(val label: String) {
+    QUEUED("Downloading"),
+    COMPLETED("Completed"),
+    FAILED("Failed")
+}
+
+data class OfflineQueueItem(
+    val id: String = UUID.randomUUID().toString(),
+    val input: String,
+    val resolvedUrl: String,
+    val title: String,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+data class DownloadRecord(
+    val id: String = UUID.randomUUID().toString(),
+    val downloadManagerId: Long = -1L,
+    val fileName: String,
+    val url: String,
+    val mimeType: String = "application/octet-stream",
+    val status: DownloadStatus = DownloadStatus.QUEUED,
+    val timestamp: Long = System.currentTimeMillis()
+)
+
+object CompanionLogic {
+    fun addOfflineItem(
+        queue: List<OfflineQueueItem>,
+        input: String,
+        resolvedUrl: String,
+        title: String,
+        maxItems: Int = 30
+    ): List<OfflineQueueItem> {
+        val cleanInput = input.trim()
+        if (cleanInput.isEmpty() || resolvedUrl.isBlank()) return queue
+        val deduped = queue.filterNot { it.resolvedUrl.equals(resolvedUrl, ignoreCase = true) }
+        val newItem = OfflineQueueItem(
+            input = cleanInput,
+            resolvedUrl = resolvedUrl,
+            title = title.ifBlank { cleanInput }
+        )
+        return (listOf(newItem) + deduped).take(maxItems)
+    }
+
+    fun popNextOfflineItem(
+        queue: List<OfflineQueueItem>
+    ): Pair<OfflineQueueItem?, List<OfflineQueueItem>> {
+        val next = queue.firstOrNull() ?: return null to emptyList()
+        return next to queue.drop(1)
+    }
+
+    fun updateDownloadStatus(
+        records: List<DownloadRecord>,
+        downloadManagerId: Long,
+        succeeded: Boolean
+    ): Pair<DownloadRecord?, List<DownloadRecord>> {
+        var matched: DownloadRecord? = null
+        val targetStatus = if (succeeded) DownloadStatus.COMPLETED else DownloadStatus.FAILED
+        val updated = records.map { rec ->
+            if (downloadManagerId > 0L && rec.downloadManagerId == downloadManagerId) {
+                val copy = rec.copy(status = targetStatus)
+                matched = copy
+                copy
+            } else {
+                rec
+            }
+        }
+        return matched to updated
+    }
+}
+
 data class BrowserTab(
     val id: String = UUID.randomUUID().toString(),
     val url: String = InternalUrls.NEW_TAB,
@@ -133,7 +225,9 @@ data class BrowserSettings(
     val developerMode: Boolean = false,
     val totalBlockedSinceInstall: Long = 0L,
     val disabledHosts: Set<String> = emptySet(),
-    val pinExtensionsButton: Boolean = true
+    val pinExtensionsButton: Boolean = true,
+    val mascotAnimationMode: MascotAnimationMode = MascotAnimationMode.ON,
+    val blockPopups: Boolean = true
 )
 
 data class QuickShortcut(
@@ -148,8 +242,10 @@ object InternalUrls {
     const val CHROME_URLS = "chrome://chrome-urls"
     const val FLAGS = "chrome://flags"
     const val SETTINGS = "chrome://settings"
+    const val AI_PROVIDERS = "chrome://ai-providers"
     const val BOOKMARKS = "chrome://bookmarks"
     const val HISTORY = "chrome://history"
+    const val DOWNLOADS = "chrome://downloads"
     const val TASK_MANAGER = "chrome://task-manager"
     const val DEVTOOLS = "devtools://devtools"
 
@@ -159,8 +255,10 @@ object InternalUrls {
         CHROME_URLS to "List of Internal URLs",
         FLAGS to "Experiments & Feature Overrides",
         SETTINGS to "Privacy, Security & WebRTC Settings",
+        AI_PROVIDERS to "AI Providers, API Keys & Free Fallback Models",
         BOOKMARKS to "Saved Bookmarks",
         HISTORY to "Browsing History",
+        DOWNLOADS to "Download Manager",
         TASK_MANAGER to "Live Process & Memory Monitor",
         DEVTOOLS to "DOM, Console & Network Inspector"
     )

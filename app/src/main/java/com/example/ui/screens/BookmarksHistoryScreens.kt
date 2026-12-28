@@ -40,6 +40,9 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.BookmarkItem
 import com.example.data.HistoryItem
+import com.example.data.MascotAnimationMode
+import com.example.ui.components.MascotMood
+import com.example.ui.components.PipPipMascot
 import java.text.DateFormat
 import java.util.Date
 
@@ -48,6 +51,9 @@ fun BookmarksScreen(
     bookmarks: List<BookmarkItem>,
     onOpenUrl: (String) -> Unit,
     onDelete: (String) -> Unit,
+    mascotAnimationMode: MascotAnimationMode = MascotAnimationMode.ON,
+    isDarkMode: Boolean = true,
+    isIncognito: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     Box(
@@ -79,10 +85,17 @@ fun BookmarksScreen(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(
-                            modifier = Modifier.padding(28.dp),
+                            modifier = Modifier.fillMaxWidth().padding(28.dp),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            Icon(Icons.Default.Bookmark, contentDescription = null, modifier = Modifier.size(36.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            PipPipMascot(
+                                size = 110.dp,
+                                mood = MascotMood.HOLDING_NOTEBOOK,
+                                animationMode = mascotAnimationMode,
+                                isDarkMode = isDarkMode,
+                                isIncognito = isIncognito,
+                                contentDescriptionText = "Cat holding notebook for empty bookmarks"
+                            )
                             Spacer(modifier = Modifier.height(8.dp))
                             Text("No bookmarks yet", style = MaterialTheme.typography.titleMedium)
                             Text("Tap the star icon in the address bar to save pages here.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -125,6 +138,9 @@ fun HistoryScreen(
     onOpenUrl: (String) -> Unit,
     onDelete: (String) -> Unit,
     onClearAll: () -> Unit,
+    mascotAnimationMode: MascotAnimationMode = MascotAnimationMode.ON,
+    isDarkMode: Boolean = true,
+    isIncognito: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     Box(
@@ -167,10 +183,17 @@ fun HistoryScreen(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(
-                            modifier = Modifier.padding(28.dp),
+                            modifier = Modifier.fillMaxWidth().padding(28.dp),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            Icon(Icons.Default.History, contentDescription = null, modifier = Modifier.size(36.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            PipPipMascot(
+                                size = 110.dp,
+                                mood = MascotMood.HOLDING_NOTEBOOK,
+                                animationMode = mascotAnimationMode,
+                                isDarkMode = isDarkMode,
+                                isIncognito = isIncognito,
+                                contentDescriptionText = "Cat holding notebook for empty history"
+                            )
                             Spacer(modifier = Modifier.height(8.dp))
                             Text("History is empty", style = MaterialTheme.typography.titleMedium)
                             Text("Sites you visit outside Incognito appear here.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)

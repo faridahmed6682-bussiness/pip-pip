@@ -83,30 +83,71 @@ object AgentGeckoBridge {
     suspend fun waitForDomStable(
         session: GeckoSession,
         maxWaitMs: Long = 3500L,
-        quietMs: Long = 500L
+        quietMs: Long = 450L
     ): AgentSafetyGuard.DomFingerprint? {
-        val started = System.currentTimeMillis()
-        var lastFp = captureFingerprint(session)
-        var stableSince = System.currentTimeMillis()
-        while (System.currentTimeMillis() - started < maxWaitMs) {
-            delay(220L)
-            val current = captureFingerprint(session) ?: continue
-            if (lastFp != null &&
-                current.url == lastFp.url &&
-                current.elementCount == lastFp.elementCount &&
-                current.textLength == lastFp.textLength &&
-                current.scrollY == lastFp.scrollY &&
-                current.scrollHeight == lastFp.scrollHeight
-            ) {
-                if (System.currentTimeMillis() - stableSince >= quietMs) {
-                    return current
-                }
-            } else {
-                lastFp = current
-                stableSince = System.currentTimeMillis()
-            }
+        val res = GeckoEngine.sendBridgeCommand(
+            session = session,
+            cmd = "wait_stable",
+            args = JSONObject()
+                .put("maxWaitMs", maxWaitMs)
+                .put("quietMs", quietMs),
+            timeoutMs = (maxWaitMs + 1500L).coerceAtMost(7500L)
+        )
+        if (res != null && res.has("url")) {
+            return AgentSafetyGuard.DomFingerprint(
+                url = res.optString("url"),
+                readyState = res.optString("readyState", "complete"),
+                elementCount = res.optInt("elementCount"),
+                textLength = res.optInt("textLength"),
+                scrollY = res.optInt("scrollY"),
+                scrollHeight = res.optInt("scrollHeight")
+            )
         }
-        return lastFp
+        // Fallback fingerprint capture if bridge timed out
+        delay(220L)
+        return captureFingerprint(session)
+    }
+
+    suspend fun readPageClean(session: GeckoSession): ReadablePageContent? {
+        val res = GeckoEngine.sendBridgeCommand(
+            session = session,
+            cmd = "read_page",
+            timeoutMs = 5000L
+        ) ?: return null
+        val text = res.optString("text")
+        if (text.isBlank()) return null
+        return ReadablePageContent(
+            url = res.optString("url"),
+            title = res.optString("title"),
+            text = text,
+            chars = res.optInt("chars", text.length)
+        )
+    }
+
+    suspend fun setOverlayMarks(session: GeckoSession, visible: Boolean): Boolean {
+        val res = GeckoEngine.sendBridgeCommand(
+            session = session,
+            cmd = "overlay_marks",
+            args = JSONObject().put("visible", visible),
+            timeoutMs = 2000L
+        )
+        return res?.optBoolean("ok", false) == true
+    }
+
+    suspend fun pressKey(
+        session: GeckoSession,
+        key: String,
+        allowApprovedSubmit: Boolean = false
+    ): DomActionStatus {
+        if (!AgentSafetyGuard.isSafeKey(key)) return DomActionStatus.UnsupportedKey(key)
+        val res = GeckoEngine.sendBridgeCommand(
+            session = session,
+            cmd = "press_key",
+            args = JSONObject()
+                .put("key", key.trim().lowercase())
+                .put("allowApprovedSubmit", allowApprovedSubmit)
+        ) ?: return DomActionStatus.NotFound
+        return parseStatus(res, requestedOption = key)
     }
 
     suspend fun scrollPage(session: GeckoSession, direction: String): Boolean {
@@ -190,6 +231,10 @@ object AgentGeckoBridge {
             "BLOCKED_SENSITIVE" -> DomActionStatus.BlockedSensitive(
                 res.optString("reason", "Blocked: refusing to interact with a sensitive field.")
             )
+            "APPROVAL_REQUIRED" -> DomActionStatus.ApprovalRequired(
+                res.optString("label", "Submit")
+            )
+            "UNSUPPORTED_KEY" -> DomActionStatus.UnsupportedKey(requestedOption)
             "LABEL_MISMATCH" -> DomActionStatus.LabelMismatch(
                 expected = res.optString("expected"),
                 actual = res.optString("actual")

@@ -21,6 +21,9 @@ class BrowserStore(private val context: Context) {
         val HISTORY = stringPreferencesKey("history_json")
         val EXTENSIONS = stringPreferencesKey("extensions_json")
         val FLAGS = stringPreferencesKey("flags_json")
+        val AGENT_CHECKPOINT = stringPreferencesKey("agent_checkpoint_json")
+        val OFFLINE_QUEUE = stringPreferencesKey("offline_queue_json")
+        val DOWNLOADS = stringPreferencesKey("downloads_json")
     }
 
     suspend fun loadSettings(): BrowserSettings {
@@ -49,7 +52,11 @@ class BrowserStore(private val context: Context) {
                 developerMode = o.optBoolean("developerMode", false),
                 totalBlockedSinceInstall = o.optLong("totalBlockedSinceInstall", 0L),
                 disabledHosts = disabledSet,
-                pinExtensionsButton = o.optBoolean("pinExtensionsButton", true)
+                pinExtensionsButton = o.optBoolean("pinExtensionsButton", true),
+                mascotAnimationMode = runCatching {
+                    MascotAnimationMode.valueOf(o.optString("mascotAnimationMode", "ON"))
+                }.getOrDefault(MascotAnimationMode.ON),
+                blockPopups = o.optBoolean("blockPopups", true)
             )
         }.getOrDefault(BrowserSettings())
     }
@@ -72,6 +79,8 @@ class BrowserStore(private val context: Context) {
             put("totalBlockedSinceInstall", settings.totalBlockedSinceInstall)
             put("disabledHosts", JSONArray(settings.disabledHosts.toList()))
             put("pinExtensionsButton", settings.pinExtensionsButton)
+            put("mascotAnimationMode", settings.mascotAnimationMode.name)
+            put("blockPopups", settings.blockPopups)
         }
         context.browserDataStore.edit { it[Keys.SETTINGS] = o.toString() }
     }
@@ -230,5 +239,94 @@ class BrowserStore(private val context: Context) {
             })
         }
         context.browserDataStore.edit { it[Keys.FLAGS] = arr.toString() }
+    }
+
+    suspend fun loadAgentCheckpoint(): com.example.agent.AgentTaskCheckpoint? {
+        val raw = context.browserDataStore.data.map { it[Keys.AGENT_CHECKPOINT] }.first()
+        return com.example.agent.AgentTaskCheckpoint.fromJsonString(raw)
+    }
+
+    suspend fun saveAgentCheckpoint(checkpoint: com.example.agent.AgentTaskCheckpoint) {
+        context.browserDataStore.edit { it[Keys.AGENT_CHECKPOINT] = checkpoint.toJsonString() }
+    }
+
+    suspend fun clearAgentCheckpoint() {
+        context.browserDataStore.edit { it.remove(Keys.AGENT_CHECKPOINT) }
+    }
+
+    suspend fun loadOfflineQueue(): List<OfflineQueueItem> {
+        val raw = context.browserDataStore.data.map { it[Keys.OFFLINE_QUEUE] }.first() ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    add(
+                        OfflineQueueItem(
+                            id = o.getString("id"),
+                            input = o.getString("input"),
+                            resolvedUrl = o.getString("resolvedUrl"),
+                            title = o.optString("title", o.getString("input")),
+                            createdAt = o.optLong("createdAt", System.currentTimeMillis())
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    suspend fun saveOfflineQueue(items: List<OfflineQueueItem>) {
+        val arr = JSONArray()
+        items.take(30).forEach { item ->
+            arr.put(JSONObject().apply {
+                put("id", item.id)
+                put("input", item.input)
+                put("resolvedUrl", item.resolvedUrl)
+                put("title", item.title)
+                put("createdAt", item.createdAt)
+            })
+        }
+        context.browserDataStore.edit { it[Keys.OFFLINE_QUEUE] = arr.toString() }
+    }
+
+    suspend fun loadDownloads(): List<DownloadRecord> {
+        val raw = context.browserDataStore.data.map { it[Keys.DOWNLOADS] }.first() ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    add(
+                        DownloadRecord(
+                            id = o.getString("id"),
+                            downloadManagerId = o.optLong("downloadManagerId", -1L),
+                            fileName = o.getString("fileName"),
+                            url = o.getString("url"),
+                            mimeType = o.optString("mimeType", "application/octet-stream"),
+                            status = runCatching {
+                                DownloadStatus.valueOf(o.optString("status", "QUEUED"))
+                            }.getOrDefault(DownloadStatus.QUEUED),
+                            timestamp = o.optLong("timestamp", System.currentTimeMillis())
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    suspend fun saveDownloads(records: List<DownloadRecord>) {
+        val arr = JSONArray()
+        records.take(100).forEach { rec ->
+            arr.put(JSONObject().apply {
+                put("id", rec.id)
+                put("downloadManagerId", rec.downloadManagerId)
+                put("fileName", rec.fileName)
+                put("url", rec.url)
+                put("mimeType", rec.mimeType)
+                put("status", rec.status.name)
+                put("timestamp", rec.timestamp)
+            })
+        }
+        context.browserDataStore.edit { it[Keys.DOWNLOADS] = arr.toString() }
     }
 }

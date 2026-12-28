@@ -64,6 +64,43 @@ data class PageDomSnapshot(
             put("visible_text", textExcerpt.take(2500))
         }.toString()
     }
+
+    /**
+     * Compact accessibility-style ref lines (agent-browser / playwright-mcp pattern)
+     * that drastically cut token usage and latency compared to full JSON per step.
+     */
+    fun toCompactRefText(maxTextChars: Int = 900): String = buildString {
+        appendLine("snap:$snapshotId url:$url title:${title.take(80)} captcha:$captchaDetected")
+        elements.forEach { el ->
+            val shortTag = when {
+                el.role == "button" || el.tag == "button" -> "btn"
+                el.tag == "a" || el.role == "link" -> "lnk"
+                el.tag == "select" -> "sel"
+                el.tag == "textarea" -> "txt"
+                el.tag == "input" -> if (el.type.isNotEmpty()) "inp:${el.type}" else "inp"
+                el.role.isNotEmpty() -> el.role
+                else -> el.tag
+            }
+            val label = if (el.sensitive) "[REDACTED_SENSITIVE]" else el.label.replace("\n", " ").take(72)
+            append("[").append(el.id).append("] ").append(shortTag).append(" \"").append(label).append("\"")
+            if (el.inViewport) append(" vp")
+            if (el.disabled) append(" dis")
+            if (el.required) append(" req")
+            if (el.sensitive) append(" sens")
+            if (el.requiresApproval) append(" appr")
+            if (el.checked != null) append(if (el.checked) " chk" else " unchk")
+            if (el.expanded != null) append(if (el.expanded) " exp" else " col")
+            if (el.hasValue && !el.sensitive) append(" val")
+            if (el.options.isNotEmpty() && !el.sensitive) {
+                append(" opts=[").append(el.options.take(10).joinToString("|") { it.take(24) }).append("]")
+            }
+            append('\n')
+        }
+        if (textExcerpt.isNotBlank() && maxTextChars > 0) {
+            append("---\n")
+            append(textExcerpt.take(maxTextChars))
+        }
+    }.trimEnd()
 }
 
 sealed interface DomActionStatus {
@@ -75,6 +112,8 @@ sealed interface DomActionStatus {
     data class LabelMismatch(val expected: String, val actual: String) : DomActionStatus
     data class BlockedSensitive(val reason: String) : DomActionStatus
     data class OptionNotFound(val requested: String) : DomActionStatus
+    data class ApprovalRequired(val label: String) : DomActionStatus
+    data class UnsupportedKey(val key: String) : DomActionStatus
 }
 
 object AgentDomBridge {
