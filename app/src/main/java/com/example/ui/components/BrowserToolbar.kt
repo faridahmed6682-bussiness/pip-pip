@@ -27,6 +27,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bookmark
@@ -126,6 +127,7 @@ fun BrowserToolbar(
     onToggleDesktopSite: () -> Unit,
     onOpenFindInPage: () -> Unit,
     onSharePage: () -> Unit,
+    onOpenInChromeTab: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var omniboxText by remember { mutableStateOf(displayUrl(tab.url)) }
@@ -467,7 +469,8 @@ fun BrowserToolbar(
                             onOpenSettings = onOpenSettings,
                             onToggleDesktopSite = onToggleDesktopSite,
                             onOpenFindInPage = onOpenFindInPage,
-                            onSharePage = { onSetMenuExpanded(false); onSharePage() }
+                            onSharePage = { onSetMenuExpanded(false); onSharePage() },
+                            onOpenInChromeTab = { onSetMenuExpanded(false); onOpenInChromeTab() }
                         )
                     }
                 }
@@ -570,7 +573,8 @@ private fun BrowserOverflowMenu(
     onOpenSettings: () -> Unit,
     onToggleDesktopSite: () -> Unit,
     onOpenFindInPage: () -> Unit,
-    onSharePage: () -> Unit
+    onSharePage: () -> Unit,
+    onOpenInChromeTab: () -> Unit
 ) {
     var showMoreToolsSubmenu by remember(expanded) { mutableStateOf(false) }
 
@@ -667,6 +671,13 @@ private fun BrowserOverflowMenu(
                 leadingIcon = { Icon(Icons.Default.Share, contentDescription = null) },
                 enabled = !InternalUrls.isInternal(tab.url),
                 onClick = onSharePage
+            )
+            DropdownMenuItem(
+                text = { Text("Open in Chrome tab") },
+                leadingIcon = { Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null) },
+                enabled = !InternalUrls.isInternal(tab.url),
+                onClick = onOpenInChromeTab,
+                modifier = Modifier.testTag("menu_open_in_chrome_tab")
             )
             DropdownMenuItem(
                 text = { Text("Find in page") },

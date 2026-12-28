@@ -74,8 +74,8 @@ object ContentBlocker {
 
     fun extractHost(url: String): String {
         return runCatching {
-            val uri = Uri.parse(url)
-            (uri.host ?: "").lowercase().removePrefix("www.")
+            val host = java.net.URI(url).host ?: Uri.parse(url).host ?: ""
+            host.lowercase().removePrefix("www.")
         }.getOrDefault("")
     }
 
@@ -84,14 +84,19 @@ object ContentBlocker {
         pageHost: String,
         mode: FilteringMode,
         blockerEnabledForProfile: Boolean,
-        disabledHosts: Set<String>
+        disabledHosts: Set<String>,
+        isForMainFrame: Boolean = false
     ): Boolean {
+        if (isForMainFrame) return false
         if (!blockerEnabledForProfile) return false
         if (mode == FilteringMode.OFF) return false
         if (pageHost.isNotEmpty() && disabledHosts.contains(pageHost)) return false
 
         val host = extractHost(requestUrl)
         if (host.isEmpty()) return false
+
+        // Never break first-party companion scripts (e.g. connect.facebook.net on facebook.com)
+        if (isFirstPartyCompanion(pageHost = pageHost, requestHost = host)) return false
 
         if (mode.level >= FilteringMode.BASIC.level) {
             if (matchesDomain(host, basicBlockedDomains)) return true
@@ -104,6 +109,24 @@ object ContentBlocker {
             if (completeExtraKeywords.any { lowerUrl.contains(it) }) return true
         }
         return false
+    }
+
+    private fun isFirstPartyCompanion(pageHost: String, requestHost: String): Boolean {
+        if (pageHost.isEmpty()) return false
+        if (requestHost == pageHost || requestHost.endsWith(".$pageHost")) return true
+
+        val onMetaSite = isSubdomainOrExact(pageHost, "facebook.com") ||
+            isSubdomainOrExact(pageHost, "fb.com") ||
+            isSubdomainOrExact(pageHost, "messenger.com") ||
+            isSubdomainOrExact(pageHost, "instagram.com")
+        if (onMetaSite && isSubdomainOrExact(requestHost, "connect.facebook.net")) {
+            return true
+        }
+        return false
+    }
+
+    private fun isSubdomainOrExact(host: String, domain: String): Boolean {
+        return host == domain || host.endsWith(".$domain")
     }
 
     private fun matchesDomain(host: String, blockList: Set<String>): Boolean {

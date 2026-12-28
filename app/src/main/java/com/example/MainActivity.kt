@@ -193,6 +193,26 @@ private fun MunsiBrowserApp(
                             runCatching {
                                 context.startActivity(Intent.createChooser(shareIntent, "Share page"))
                             }
+                        },
+                        onOpenInChromeTab = {
+                            val url = activeTab.url
+                            if (!InternalUrls.isInternal(url) &&
+                                (url.startsWith("https://") || url.startsWith("http://"))
+                            ) {
+                                val customTabIntent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)).apply {
+                                    val extras = android.os.Bundle().apply {
+                                        putBinder("android.support.customtabs.extra.SESSION", null)
+                                    }
+                                    putExtras(extras)
+                                    putExtra("android.support.customtabs.extra.TOOLBAR_COLOR", android.graphics.Color.parseColor("#202227"))
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                runCatching {
+                                    context.startActivity(customTabIntent)
+                                }.onFailure {
+                                    viewModel.showMessage("No browser available to open this page externally.")
+                                }
+                            }
                         }
                     )
                 }
