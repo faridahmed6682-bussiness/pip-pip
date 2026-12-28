@@ -245,6 +245,8 @@ object GeckoEngine {
         runCatching { session.close() }
     }
 
+    fun hasBridgePort(session: GeckoSession): Boolean = sessionPorts.containsKey(session)
+
     suspend fun sendBridgeCommand(
         session: GeckoSession,
         cmd: String,

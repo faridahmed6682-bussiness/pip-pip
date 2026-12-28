@@ -47,7 +47,7 @@ class AgentResearchLogicTest {
         assertEquals(
             AgentExecutionMode.MULTI_TAB,
             AgentResearchLogic.resolveExecutionMode(
-                goal = "Click menu",
+                goal = "Compare prices of 2 phones",
                 selectedMode = AgentExecutionMode.MULTI_TAB,
                 activeTabIsInternal = false
             )
@@ -59,6 +59,35 @@ class AgentResearchLogicTest {
                 selectedMode = AgentExecutionMode.AUTO,
                 activeTabIsInternal = true
             )
+        )
+        // Real-device regression tests from user screenshots:
+        assertEquals(
+            AgentExecutionMode.NAVIGATE,
+            AgentResearchLogic.resolveExecutionMode(
+                goal = "গুগল এআই স্টুডিও তে লগিন করে দাও",
+                selectedMode = AgentExecutionMode.AUTO,
+                activeTabIsInternal = true
+            )
+        )
+        assertEquals(
+            AgentExecutionMode.NAVIGATE,
+            AgentResearchLogic.resolveExecutionMode(
+                goal = "গুগল এআই স্টুডিও তে লগিন করে দাও",
+                selectedMode = AgentExecutionMode.MULTI_TAB,
+                activeTabIsInternal = true
+            )
+        )
+        assertEquals(
+            AgentExecutionMode.NAVIGATE,
+            AgentResearchLogic.resolveExecutionMode(
+                goal = "চাকরির আবেদন করে দাও একটা",
+                selectedMode = AgentExecutionMode.AUTO,
+                activeTabIsInternal = true
+            )
+        )
+        assertEquals(
+            "https://aistudio.google.com",
+            AgentResearchLogic.resolveQuickStartUrl("গুগল এআই স্টুডিও তে লগিন করে দাও")
         )
     }
 

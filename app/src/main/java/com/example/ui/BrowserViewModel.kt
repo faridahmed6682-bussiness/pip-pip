@@ -1321,7 +1321,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             activeTabIsInternal = activeIsInternal
         )
 
+        val previousMode = _uiState.value.agentMode
         appendAgentMessage("user", normalizedGoal)
+        if (previousMode == AgentExecutionMode.MULTI_TAB && resolvedMode == AgentExecutionMode.NAVIGATE) {
+            appendAgentMessage(
+                role = "system",
+                text = "Interactive/login task detected — opening in your visible tab so you can sign in & approve safely.",
+                badge = "LIVE TAB"
+            )
+        }
         _uiState.update {
             it.copy(
                 agentRunning = true,
@@ -1427,8 +1435,21 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 }.awaitAll().filterNotNull()
 
                 if (extracted.isEmpty()) {
+                    val topUrl = targets.firstOrNull()?.url
+                    if (topUrl != null && AgentResearchLogic.isSafePublicHttpUrl(topUrl)) {
+                        appendAgentMessage(
+                            role = "system",
+                            text = "This site needs a live visible tab (JS/login). Opening ${AgentResearchLogic.hostLabel(topUrl)} for you…",
+                            badge = "OPENED TAB"
+                        )
+                        navigate(topUrl)
+                    }
                     _uiState.update { it.copy(agentRunning = false) }
-                    appendAgentMessage("safety", "Background tabs could not extract readable content. Try Chat Research mode.", badge = "MULTI-TAB")
+                    appendAgentMessage(
+                        "safety",
+                        "Background tabs could not read this page (login or JS wall). Use Browse mode on the visible tab or Chat Research.",
+                        badge = "MULTI-TAB"
+                    )
                     return@launch
                 }
 
@@ -1494,6 +1515,17 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         var session: GeckoSession? = null
         return try {
             updateBgTabProgress(index) { it.copy(status = BgAgentTabProgress.Status.LOADING) }
+
+            // 1) Fast HTTP extraction first (0 extra GeckoView RAM, works even when headless port won't attach)
+            val httpSource = AgentResearchClient.fetchReadableViaHttp(source.url, source.title)
+            if (httpSource != null && httpSource.snippet.length >= 100) {
+                updateBgTabProgress(index) {
+                    it.copy(title = httpSource.title, status = BgAgentTabProgress.Status.DONE, chars = httpSource.snippet.length)
+                }
+                return httpSource
+            }
+
+            // 2) Fallback: headless GeckoSession for JS-rendered pages
             session = withContext(Dispatchers.Main.immediate) {
                 GeckoEngine.createSession(
                     context = getApplication(),
@@ -1523,29 +1555,31 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 it.copy(title = loadedTitle, status = BgAgentTabProgress.Status.EXTRACTING)
             }
 
-            // Dismiss any cookie overlay, then extract compact Readability text
             val currentSession = session
             var readable: ReadablePageContent? = null
-            if (currentSession != null) {
-                for (attempt in 0 until 4) {
-                    if (attempt == 0) AgentGeckoBridge.dismissOverlays(currentSession)
-                    val candidate = AgentGeckoBridge.readPageClean(currentSession)
-                    if (candidate != null && candidate.text.length >= 40) {
-                        readable = candidate
-                        break
-                    }
-                    delay(350L)
+            var waitPortMs = 0L
+            while (waitPortMs < 4000L && !GeckoEngine.hasBridgePort(currentSession)) {
+                delay(250L)
+                waitPortMs += 250L
+            }
+            for (attempt in 0 until 4) {
+                if (attempt == 0) AgentGeckoBridge.dismissOverlays(currentSession)
+                val candidate = AgentGeckoBridge.readPageClean(currentSession)
+                if (candidate != null && candidate.text.length >= 40) {
+                    readable = candidate
+                    break
                 }
-                if (readable == null || readable!!.text.length < 40) {
-                    val snap = AgentGeckoBridge.takeSnapshot(currentSession)
-                    if (snap != null && snap.textExcerpt.isNotBlank()) {
-                        readable = ReadablePageContent(
-                            url = snap.url.ifBlank { source.url },
-                            title = snap.title.ifBlank { loadedTitle },
-                            text = snap.textExcerpt,
-                            chars = snap.textExcerpt.length
-                        )
-                    }
+                delay(350L)
+            }
+            if (readable == null || readable.text.length < 40) {
+                val snap = AgentGeckoBridge.takeSnapshot(currentSession)
+                if (snap != null && snap.textExcerpt.isNotBlank()) {
+                    readable = ReadablePageContent(
+                        url = snap.url.ifBlank { source.url },
+                        title = snap.title.ifBlank { loadedTitle },
+                        text = snap.textExcerpt,
+                        chars = snap.textExcerpt.length
+                    )
                 }
             }
 
@@ -1653,11 +1687,28 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     if (!AgentSafetyGuard.isStepAllowed(step)) break
                     _uiState.update { it.copy(agentStep = step) }
 
-                    val tab = _uiState.value.activeTab
-                    val session = getActiveSession()
+                    var tab = _uiState.value.activeTab
+                    var session = getActiveSession()
+
+                    // Fast 0-token jump when starting from New Tab and the goal names a known site or URL
+                    if (step == 1 && activeAgentHistory.isEmpty() && InternalUrls.isInternal(tab.url)) {
+                        val quickUrl = AgentResearchLogic.resolveQuickStartUrl(activeAgentGoal)
+                        if (quickUrl != null && AgentSafetyGuard.isSafeNavigationUrl(quickUrl)) {
+                            appendAgentMessage(
+                                role = "system",
+                                text = "Opening ${AgentResearchLogic.hostLabel(quickUrl)} in your active tab…",
+                                badge = "NAVIGATE"
+                            )
+                            navigate(quickUrl)
+                            val readySession = waitForActiveWebPageReady(timeoutMs = 10_000L)
+                            tab = _uiState.value.activeTab
+                            session = readySession
+                            activeAgentHistory.add("navigate(-> $quickUrl) -> OK: Opened ${tab.url}")
+                        }
+                    }
 
                     // Auto-dismiss common cookie/consent banners once before step 1
-                    if (step == 1 && activeAgentHistory.isEmpty() && session != null && !InternalUrls.isInternal(tab.url)) {
+                    if (step == 1 && session != null && !InternalUrls.isInternal(tab.url) && GeckoEngine.hasBridgePort(session)) {
                         val dismissedLabel = AgentGeckoBridge.dismissOverlays(session)
                         if (dismissedLabel != null) {
                             appendAgentMessage("system", "Dismissed cookie banner ($dismissedLabel).", badge = "OVERLAY")
@@ -1930,6 +1981,30 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         return executeSingleAgentAction(decision, snapshot, bypassApproval)
     }
 
+    /**
+     * Waits after leaving chrome://newtab (or any navigation) until GeckoBrowserHost mounts
+     * the GeckoSession, the WebExtension bridge port connects, and the page finishes loading.
+     */
+    private suspend fun waitForActiveWebPageReady(timeoutMs: Long = 10_000L): GeckoSession? {
+        val startedAt = System.currentTimeMillis()
+        var session: GeckoSession? = null
+        while (System.currentTimeMillis() - startedAt < timeoutMs) {
+            session = getActiveSession()
+            val tab = _uiState.value.activeTab
+            val hasPort = session != null && GeckoEngine.hasBridgePort(session)
+            val settled = !tab.isLoading && tab.progress >= 90
+            if (hasPort && settled) {
+                delay(200L)
+                return session
+            }
+            if (hasPort && System.currentTimeMillis() - startedAt > 5_500L) {
+                return session
+            }
+            delay(250L)
+        }
+        return getActiveSession()
+    }
+
     private suspend fun executeSingleAgentAction(
         decision: AgentStepAction,
         snapshot: PageDomSnapshot?,
@@ -2050,15 +2125,27 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     appendAgentMessage("safety", "Blocked unsafe URL scheme: ${decision.url}", badge = "BLOCKED")
                     AgentActionResult.PausedOrBlocked
                 } else {
+                    val beforeTabUrl = _uiState.value.activeTab.url
                     navigate(decision.url)
-                    delay(300L)
-                    val activeSession = getActiveSession()
-                    val afterFp = activeSession?.let { AgentGeckoBridge.waitForDomStable(it, maxWaitMs = 4500L, quietMs = 500L) }
-                    val verification = AgentSafetyGuard.verifyActionOutcome(
-                        action = "navigate",
-                        before = beforeFp,
-                        after = afterFp
-                    )
+                    val activeSession = waitForActiveWebPageReady(timeoutMs = 10_000L)
+                    val afterTabUrl = _uiState.value.activeTab.url
+                    val afterFp = activeSession?.takeIf { GeckoEngine.hasBridgePort(it) }?.let {
+                        AgentGeckoBridge.waitForDomStable(it, maxWaitMs = 3500L, quietMs = 450L)
+                    }
+                    val urlActuallyChanged = !InternalUrls.isInternal(afterTabUrl) &&
+                        !afterTabUrl.equals(beforeTabUrl, ignoreCase = true)
+                    val verification = if (urlActuallyChanged && beforeFp == null) {
+                        AgentSafetyGuard.ActionVerification(
+                            changed = true,
+                            summary = "Opened $afterTabUrl"
+                        )
+                    } else {
+                        AgentSafetyGuard.verifyActionOutcome(
+                            action = "navigate",
+                            before = beforeFp,
+                            after = afterFp
+                        )
+                    }
                     AgentActionResult.Executed(verification)
                 }
             }

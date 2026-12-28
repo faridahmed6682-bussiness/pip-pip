@@ -79,10 +79,27 @@ object AgentResearchLogic {
     )
 
     private val NAVIGATE_HINTS = listOf(
-        "click ", "tap ", "press ", "scroll ", "login", "log in", "sign in",
-        "fill ", "type ", "select ", "submit", "buy ", "add to cart", "checkout",
-        "download ", "open settings", "go back", "reload",
-        "ক্লিক", "ট্যাপ", "স্ক্রল", "লগইন", "ফর্ম", "লিখো", "ডাউনলোড", "সাবমিট", "খুলুন"
+        "click ", "tap ", "press ", "scroll ", "login", "log in", "sign in", "sign up",
+        "register", "create account", "apply", "job application", "fill ", "type ",
+        "select ", "submit", "buy ", "add to cart", "checkout", "book ", "order ",
+        "download ", "open ", "go to ", "visit ", "navigate", "go back", "reload",
+        // Bengali interactive / live-browser action triggers
+        "ক্লিক", "ট্যাপ", "স্ক্রল", "লগইন", "লগ ইন", "সাইন ইন", "সাইন আপ", "রেজিস্টার",
+        "আবেদন", "এপ্লাই", "চাকরির আবেদন", "ফর্ম", "লিখো", "ডাউনলোড", "সাবমিট",
+        "খোলো", "খুলুন", "খুলে দাও", "যাও", "অ্যাকাউন্ট", "কিনে", "অর্ডার", "বুক ", "করে দাও"
+    )
+
+    private val QUICK_START_SITES = listOf(
+        listOf("google ai studio", "ai studio", "গুগল এআই স্টুডিও", "এআই স্টুডিও") to "https://aistudio.google.com",
+        listOf("youtube", "ইউটিউব") to "https://www.youtube.com",
+        listOf("gmail", "জিমেইল") to "https://mail.google.com",
+        listOf("github", "গিটহাব") to "https://github.com",
+        listOf("facebook", "ফেসবুক") to "https://www.facebook.com",
+        listOf("wikipedia", "উইকিপিডিয়া", "উইকিপিডিয়া") to "https://www.wikipedia.org",
+        listOf("duckduckgo", "ডাকডাকগো") to "https://duckduckgo.com",
+        listOf("google maps", "গুগল ম্যাপ") to "https://maps.google.com",
+        listOf("teletalk", "টেলিটক") to "https://alljobs.teletalk.com.bd",
+        listOf("bdjobs", "বিডিজবস") to "https://www.bdjobs.com"
     )
 
     private val DDG_LINK_REGEX = Regex(
@@ -102,31 +119,62 @@ object AgentResearchLogic {
     private val MULTI_NL_REGEX = Regex("""\n{3,}""")
 
     /**
+     * Returns true when the prompt clearly asks to perform an interactive browser action
+     * (login, apply, fill form, click, buy, navigate, open a site) that belongs in the
+     * visible live tab rather than read-only chat research or hidden background tabs.
+     */
+    fun isInteractiveActionGoal(goal: String): Boolean {
+        val lower = goal.trim().lowercase()
+        if (lower.isEmpty()) return false
+        return NAVIGATE_HINTS.any { lower.contains(it) }
+    }
+
+    /**
+     * Instant 0-token starter URL when the user names a well-known site or pastes a URL.
+     */
+    fun resolveQuickStartUrl(goal: String): String? {
+        val explicit = extractUrls(goal, maxUrls = 1).firstOrNull()
+        if (explicit != null) return explicit
+        val lower = goal.trim().lowercase()
+        return QUICK_START_SITES.firstOrNull { (aliases, _) ->
+            aliases.any { lower.contains(it) }
+        }?.second
+    }
+
+    /**
      * Decides whether a goal should run as:
      *  - [AgentExecutionMode.CHAT_RESEARCH] (0 GeckoView tabs, ultra-low token)
      *  - [AgentExecutionMode.MULTI_TAB] (<=3 parallel background GeckoView sessions)
-     *  - [AgentExecutionMode.NAVIGATE] (active tab DOM agent loop)
+     *  - [AgentExecutionMode.NAVIGATE] (visible active tab DOM agent loop)
      */
     fun resolveExecutionMode(
         goal: String,
         selectedMode: AgentExecutionMode,
         activeTabIsInternal: Boolean
     ): AgentExecutionMode {
-        if (selectedMode != AgentExecutionMode.AUTO) return selectedMode
         val lower = goal.trim().lowercase()
-        val urls = extractUrls(goal, maxUrls = MAX_BG_AGENT_TABS)
+        val hasNavIntent = isInteractiveActionGoal(goal)
 
+        // Login/apply/form tasks cannot finish in hidden headless tabs — always keep them in the visible tab
+        if (selectedMode == AgentExecutionMode.MULTI_TAB && hasNavIntent && !MULTI_TAB_HINTS.any { lower.contains(it) }) {
+            return AgentExecutionMode.NAVIGATE
+        }
+        if (selectedMode != AgentExecutionMode.AUTO) return selectedMode
+
+        val urls = extractUrls(goal, maxUrls = MAX_BG_AGENT_TABS)
         if (MULTI_TAB_HINTS.any { lower.contains(it) }) {
             return AgentExecutionMode.MULTI_TAB
         }
-        val hasNavIntent = NAVIGATE_HINTS.any { lower.contains(it) }
+        if (hasNavIntent) {
+            return AgentExecutionMode.NAVIGATE
+        }
         val hasResearchIntent = RESEARCH_HINTS.any { lower.contains(it) } ||
             urls.size >= 2 ||
             lower.endsWith("?")
 
         return when {
-            hasResearchIntent && !hasNavIntent -> AgentExecutionMode.CHAT_RESEARCH
-            activeTabIsInternal && !hasNavIntent -> AgentExecutionMode.CHAT_RESEARCH
+            hasResearchIntent -> AgentExecutionMode.CHAT_RESEARCH
+            activeTabIsInternal -> AgentExecutionMode.CHAT_RESEARCH
             else -> AgentExecutionMode.NAVIGATE
         }
     }
@@ -308,6 +356,20 @@ object AgentResearchClient {
             val encoded = runCatching { URLEncoder.encode(query.trim(), "UTF-8") }.getOrNull() ?: return@withContext emptyList()
             val html = httpGetText("https://html.duckduckgo.com/html/?q=$encoded") ?: return@withContext emptyList()
             AgentResearchLogic.parseDuckDuckGoHtmlResults(html, maxUrls)
+        }
+
+    suspend fun fetchReadableViaHttp(url: String, fallbackTitle: String = ""): ResearchSource? =
+        withContext(Dispatchers.IO) {
+            if (!AgentResearchLogic.isSafePublicHttpUrl(url)) return@withContext null
+            withTimeoutOrNull(9_000L) {
+                val html = httpGetText(url) ?: return@withTimeoutOrNull null
+                val clean = AgentResearchLogic.stripHtmlToCompactText(html, AgentResearchLogic.MAX_SOURCE_CHARS)
+                if (clean.length < 100) return@withTimeoutOrNull null
+                val title = AgentResearchLogic.extractHtmlTitle(html)
+                    .ifBlank { fallbackTitle }
+                    .ifBlank { AgentResearchLogic.hostLabel(url) }
+                ResearchSource(title = title, url = url, snippet = clean, via = "http")
+            }
         }
 
     suspend fun runFastChatResearch(

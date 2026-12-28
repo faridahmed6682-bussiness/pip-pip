@@ -62,6 +62,12 @@ object AgentBackendClient {
           - batch: execute up to 5 safe sequential steps in one turn. Never put risky pay/send/delete clicks inside a batch.
           - done / handoff.
 
+        Starting from New Tab or any page:
+          - You CAN open ANY public website directly using {"action":"navigate","url":"https://..."} (e.g. Google AI Studio = https://aistudio.google.com, YouTube = https://www.youtube.com, Gmail = https://mail.google.com, or DuckDuckGo search https://duckduckgo.com/?q=...).
+          - For login, sign-up, job application, booking, or form tasks: FIRST navigate to the real website, locate the login button / listing / form, click to reach it, and ONLY call "handoff" (with a clear helpful message in the user's language) once an actual password, OTP, NID, payment card, or CAPTCHA input is visible on the page.
+          - NEVER refuse by saying you cannot open websites — you directly control the user's live browser tab.
+          - Write "thought" in the same language as the user's goal (Bengali if the user wrote in Bengali).
+
         Planning: on step 1 or when goal changes, return a short "plan" array (2-6 steps) and "activePlanIndex" (0-based).
         Respond strictly with a single JSON object:
         {"action":"click|click_xy|type|select|press_key|scroll|navigate|back|forward|reload|read_page|batch|done|handoff","targetId":1,"x":-1,"y":-1,"expectedLabel":"Next","text":"","url":"","key":"","direction":"down","plan":["Open page"],"activePlanIndex":0,"batch":[],"requestVisionNext":false,"thought":"short status"}
