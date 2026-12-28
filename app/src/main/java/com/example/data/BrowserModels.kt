@@ -120,7 +120,7 @@ data class NetworkLogEntry(
 data class BrowserSettings(
     val themeMode: ThemeMode = ThemeMode.DARK,
     val searchEngine: SearchEngine = SearchEngine.GOOGLE,
-    val webRtcPolicy: WebRtcPolicy = WebRtcPolicy.DISABLE_NON_PROXIED_UDP,
+    val webRtcPolicy: WebRtcPolicy = WebRtcPolicy.DEFAULT_PUBLIC_INTERFACE_ONLY,
     val filteringMode: FilteringMode = FilteringMode.OPTIMAL,
     val enhancedDarkMode: Boolean = false,
     val bottomToolbar: Boolean = false,

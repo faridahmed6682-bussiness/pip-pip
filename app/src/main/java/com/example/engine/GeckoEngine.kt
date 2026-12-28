@@ -1,0 +1,273 @@
+package com.example.engine
+
+import android.content.Context
+import android.util.Log
+import com.example.data.BrowserSettings
+import com.example.data.FilteringMode
+import com.example.data.WebRtcPolicy
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
+import org.mozilla.geckoview.ContentBlocking
+import org.mozilla.geckoview.GeckoResult
+import org.mozilla.geckoview.GeckoRuntime
+import org.mozilla.geckoview.GeckoRuntimeSettings
+import org.mozilla.geckoview.GeckoSession
+import org.mozilla.geckoview.GeckoSessionSettings
+import org.mozilla.geckoview.StorageController
+import org.mozilla.geckoview.WebExtension
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Manages the process-wide Mozilla GeckoView engine, built-in Tracking Protection,
+ * isolated Private (Incognito) browsing, and the CSP-safe WebExtension bridge.
+ */
+object GeckoEngine {
+
+    private const val TAG = "GeckoEngine"
+    private const val BRIDGE_LOCATION = "resource://android/assets/extensions/pip_pip_gecko_bridge/"
+    private const val BRIDGE_ID = "pippip-bridge@farid.pippip"
+    private const val NATIVE_APP_NAME = "pippip_bridge"
+
+    @Volatile
+    private var runtime: GeckoRuntime? = null
+
+    @Volatile
+    private var bridgeExtension: WebExtension? = null
+
+    private val sessionPorts = ConcurrentHashMap<GeckoSession, WebExtension.Port>()
+    private val pendingRequests = ConcurrentHashMap<String, CompletableDeferred<JSONObject>>()
+    private val pendingSessionAttachments = ConcurrentHashMap.newKeySet<GeckoSession>()
+
+    fun getOrCreateRuntime(context: Context, initialSettings: BrowserSettings): GeckoRuntime {
+        runtime?.let { return it }
+        synchronized(this) {
+            runtime?.let { return it }
+            val runtimeSettings = GeckoRuntimeSettings.Builder()
+                .contentBlocking(buildContentBlocking(initialSettings))
+                .javaScriptEnabled(initialSettings.javaScriptEnabled)
+                .consoleOutput(false)
+                .aboutConfigEnabled(false)
+                .automaticFontSizeAdjustment(true)
+                .build()
+            val created = GeckoRuntime.create(context.applicationContext, runtimeSettings)
+            runtime = created
+            installBridgeExtension(created)
+            return created
+        }
+    }
+
+    fun createSession(
+        context: Context,
+        settings: BrowserSettings,
+        isIncognito: Boolean,
+        isDesktopSite: Boolean
+    ): GeckoSession {
+        val rt = getOrCreateRuntime(context, settings)
+        val sessionSettings = GeckoSessionSettings.Builder()
+            .usePrivateMode(isIncognito)
+            .userAgentMode(
+                if (isDesktopSite) GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
+                else GeckoSessionSettings.USER_AGENT_MODE_MOBILE
+            )
+            .viewportMode(
+                if (isDesktopSite) GeckoSessionSettings.VIEWPORT_MODE_DESKTOP
+                else GeckoSessionSettings.VIEWPORT_MODE_MOBILE
+            )
+            .suspendMediaWhenInactive(true)
+            .allowJavascript(settings.javaScriptEnabled)
+            .build()
+        val session = GeckoSession(sessionSettings)
+        session.open(rt)
+        attachBridgeToSession(session)
+        return session
+    }
+
+    fun applyRuntimeSettings(settings: BrowserSettings) {
+        val rt = runtime ?: return
+        runCatching {
+            rt.settings.javaScriptEnabled = settings.javaScriptEnabled
+            val cb = rt.settings.contentBlocking
+            when (settings.filteringMode) {
+                FilteringMode.OFF -> {
+                    cb.setAntiTracking(ContentBlocking.AntiTracking.NONE)
+                    cb.setCookieBehavior(ContentBlocking.CookieBehavior.ACCEPT_ALL)
+                }
+                FilteringMode.BASIC -> {
+                    cb.setAntiTracking(
+                        ContentBlocking.AntiTracking.CRYPTOMINING or
+                            ContentBlocking.AntiTracking.FINGERPRINTING
+                    )
+                    cb.setCookieBehavior(
+                        if (settings.blockThirdPartyCookies) ContentBlocking.CookieBehavior.ACCEPT_NON_TRACKERS
+                        else ContentBlocking.CookieBehavior.ACCEPT_ALL
+                    )
+                }
+                FilteringMode.OPTIMAL -> {
+                    cb.setAntiTracking(ContentBlocking.AntiTracking.DEFAULT)
+                    cb.setCookieBehavior(
+                        if (settings.blockThirdPartyCookies) ContentBlocking.CookieBehavior.ACCEPT_FIRST_PARTY_AND_ISOLATE_OTHERS
+                        else ContentBlocking.CookieBehavior.ACCEPT_ALL
+                    )
+                }
+                FilteringMode.COMPLETE -> {
+                    cb.setAntiTracking(ContentBlocking.AntiTracking.STRICT)
+                    cb.setCookieBehavior(ContentBlocking.CookieBehavior.ACCEPT_NON_TRACKERS)
+                }
+            }
+            cb.setSafeBrowsing(ContentBlocking.SafeBrowsing.DEFAULT)
+            // Keep WebRTC usable for Messenger/Meet/WhatsApp by default; only hint relay when strict
+            if (settings.webRtcPolicy == WebRtcPolicy.DISABLE_NON_PROXIED_UDP) {
+                cb.setEnhancedTrackingProtectionLevel(ContentBlocking.EtpLevel.STRICT)
+            } else {
+                cb.setEnhancedTrackingProtectionLevel(ContentBlocking.EtpLevel.DEFAULT)
+            }
+        }.onFailure {
+            Log.w(TAG, "Could not update runtime settings", it)
+        }
+    }
+
+    fun applyDesktopMode(session: GeckoSession, isDesktopSite: Boolean) {
+        runCatching {
+            session.settings.userAgentMode =
+                if (isDesktopSite) GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
+                else GeckoSessionSettings.USER_AGENT_MODE_MOBILE
+            session.settings.viewportMode =
+                if (isDesktopSite) GeckoSessionSettings.VIEWPORT_MODE_DESKTOP
+                else GeckoSessionSettings.VIEWPORT_MODE_MOBILE
+            session.reload()
+        }
+    }
+
+    fun clearAllBrowsingData() {
+        val rt = runtime ?: return
+        runCatching {
+            rt.storageController.clearData(StorageController.ClearFlags.ALL)
+        }
+    }
+
+    fun detachSession(session: GeckoSession) {
+        pendingSessionAttachments.remove(session)
+        sessionPorts.remove(session)?.disconnect()
+        runCatching { session.close() }
+    }
+
+    suspend fun sendBridgeCommand(
+        session: GeckoSession,
+        cmd: String,
+        args: JSONObject = JSONObject(),
+        timeoutMs: Long = 5000L
+    ): JSONObject? {
+        val port = sessionPorts[session] ?: return null
+        val reqId = UUID.randomUUID().toString()
+        val message = JSONObject().apply {
+            put("reqId", reqId)
+            put("cmd", cmd)
+            val keys = args.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                put(k, args.get(k))
+            }
+        }
+        val deferred = CompletableDeferred<JSONObject>()
+        pendingRequests[reqId] = deferred
+        return try {
+            port.postMessage(message)
+            withTimeoutOrNull(timeoutMs) { deferred.await() }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Bridge command failed: $cmd", t)
+            null
+        } finally {
+            pendingRequests.remove(reqId)
+        }
+    }
+
+    private fun buildContentBlocking(settings: BrowserSettings): ContentBlocking.Settings {
+        val antiTracking = when (settings.filteringMode) {
+            FilteringMode.OFF -> ContentBlocking.AntiTracking.NONE
+            FilteringMode.BASIC ->
+                ContentBlocking.AntiTracking.CRYPTOMINING or
+                    ContentBlocking.AntiTracking.FINGERPRINTING
+            FilteringMode.OPTIMAL -> ContentBlocking.AntiTracking.DEFAULT
+            FilteringMode.COMPLETE -> ContentBlocking.AntiTracking.STRICT
+        }
+        val cookieBehavior = if (settings.blockThirdPartyCookies && settings.filteringMode != FilteringMode.OFF) {
+            ContentBlocking.CookieBehavior.ACCEPT_FIRST_PARTY_AND_ISOLATE_OTHERS
+        } else {
+            ContentBlocking.CookieBehavior.ACCEPT_ALL
+        }
+        return ContentBlocking.Settings.Builder()
+            .antiTracking(antiTracking)
+            .safeBrowsing(ContentBlocking.SafeBrowsing.DEFAULT)
+            .cookieBehavior(cookieBehavior)
+            .enhancedTrackingProtectionLevel(ContentBlocking.EtpLevel.DEFAULT)
+            .build()
+    }
+
+    private fun installBridgeExtension(rt: GeckoRuntime) {
+        rt.webExtensionController
+            .ensureBuiltIn(BRIDGE_LOCATION, BRIDGE_ID)
+            .accept(
+                { ext ->
+                    if (ext != null) {
+                        bridgeExtension = ext
+                        pendingSessionAttachments.forEach { session ->
+                            registerMessageDelegate(session, ext)
+                        }
+                        pendingSessionAttachments.clear()
+                    }
+                },
+                { err ->
+                    Log.e(TAG, "Failed to install Gecko bridge extension", err)
+                }
+            )
+    }
+
+    private fun attachBridgeToSession(session: GeckoSession) {
+        val ext = bridgeExtension
+        if (ext != null) {
+            registerMessageDelegate(session, ext)
+        } else {
+            pendingSessionAttachments.add(session)
+        }
+    }
+
+    private fun registerMessageDelegate(session: GeckoSession, ext: WebExtension) {
+        runCatching {
+            session.webExtensionController.setMessageDelegate(
+                ext,
+                object : WebExtension.MessageDelegate {
+                    override fun onConnect(port: WebExtension.Port) {
+                        sessionPorts[session] = port
+                        port.setDelegate(object : WebExtension.PortDelegate {
+                            override fun onPortMessage(message: Any, port: WebExtension.Port) {
+                                val obj = message as? JSONObject ?: return
+                                val reqId = obj.optString("reqId")
+                                val payload = obj.optJSONObject("payload") ?: JSONObject()
+                                if (reqId.isNotEmpty()) {
+                                    pendingRequests.remove(reqId)?.complete(payload)
+                                }
+                            }
+
+                            override fun onDisconnect(port: WebExtension.Port) {
+                                sessionPorts.remove(session, port)
+                            }
+                        })
+                    }
+
+                    override fun onMessage(
+                        nativeApp: String,
+                        message: Any,
+                        sender: WebExtension.MessageSender
+                    ): GeckoResult<Any>? {
+                        return null
+                    }
+                },
+                NATIVE_APP_NAME
+            )
+        }.onFailure {
+            Log.w(TAG, "Failed to register message delegate on session", it)
+        }
+    }
+}

@@ -32,11 +32,16 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.InternalUrls
 import com.example.ui.BrowserUiState
 import com.example.ui.BrowserViewModel
+import android.app.Activity
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.example.ui.components.AgentPanelOverlay
 import com.example.ui.components.BrowserToolbar
 import com.example.ui.components.FindInPageBar
+import com.example.ui.components.GeckoBrowserHost
 import com.example.ui.components.ShieldPopupDialog
-import com.example.ui.components.WebViewHost
 import com.example.ui.screens.BookmarksScreen
 import com.example.ui.screens.ChromeUrlsScreen
 import com.example.ui.screens.DevToolsScreen
@@ -95,6 +100,19 @@ private fun MunsiBrowserApp(
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
     val activeTab = state.activeTab
+    var isFullScreenVideo by remember { mutableStateOf(false) }
+
+    LaunchedEffect(isFullScreenVideo) {
+        val window = (context as? Activity)?.window ?: return@LaunchedEffect
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        if (isFullScreenVideo) {
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
 
     LaunchedEffect(state.snackbarMessage) {
         val msg = state.snackbarMessage
@@ -129,7 +147,7 @@ private fun MunsiBrowserApp(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background),
-        contentWindowInsets = WindowInsets.safeDrawing,
+        contentWindowInsets = if (isFullScreenVideo) WindowInsets(0, 0, 0, 0) else WindowInsets.safeDrawing,
         snackbarHost = { SnackbarHost(snackbarHostState) }
     ) { innerPadding ->
         BoxWithConstraints(
@@ -218,7 +236,7 @@ private fun MunsiBrowserApp(
                 }
 
                 Column(modifier = Modifier.fillMaxSize()) {
-                    if (!state.settings.bottomToolbar) {
+                    if (!state.settings.bottomToolbar && !isFullScreenVideo) {
                         toolbarContent()
                     }
 
@@ -324,26 +342,25 @@ private fun MunsiBrowserApp(
                             )
 
                             else -> androidx.compose.runtime.key(activeTab.id) {
-                                WebViewHost(
+                                GeckoBrowserHost(
                                     tab = activeTab,
                                     settings = state.settings,
-                                    extensions = state.extensions,
-                                    blockerActive = state.isBlockerActiveInCurrentTab,
-                                    titaniumActive = state.isTitaniumExtensionActiveInCurrentTab,
-                                    existingWebView = viewModel.getWebView(activeTab.id),
-                                    onRegisterWebView = viewModel::registerWebView,
+                                    existingSession = viewModel.getSession(activeTab.id),
+                                    onRegisterSession = viewModel::registerSession,
+                                    onReplaceSession = viewModel::replaceSession,
+                                    onOpenPopupSession = viewModel::openPopupSession,
+                                    onCloseSessionTab = viewModel::closeTab,
                                     onTabUpdated = viewModel::updateTabState,
                                     onPageVisited = viewModel::recordPageVisit,
                                     onNetworkRequest = viewModel::recordNetworkRequest,
-                                    onConsoleLog = viewModel::recordConsoleMessage,
-                                    onFindResult = viewModel::updateFindMatches,
-                                    onDownloadNotice = viewModel::showMessage
+                                    onFullScreenChanged = { fs -> isFullScreenVideo = fs },
+                                    onNotice = viewModel::showMessage
                                 )
                             }
                         }
                     }
 
-                    if (state.settings.bottomToolbar) {
+                    if (state.settings.bottomToolbar && !isFullScreenVideo) {
                         toolbarContent()
                     }
                 }

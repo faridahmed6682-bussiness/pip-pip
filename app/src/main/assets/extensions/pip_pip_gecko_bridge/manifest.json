@@ -1,0 +1,24 @@
+{
+  "manifest_version": 2,
+  "name": "Pip Pip Gecko Bridge",
+  "version": "1.0.0",
+  "description": "Built-in CSP-safe messaging bridge connecting Pip Pip Agent, DevTools, and page controls to GeckoView tabs.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "pippip-bridge@farid.pippip"
+    }
+  },
+  "permissions": [
+    "nativeMessaging",
+    "geckoViewAddons",
+    "<all_urls>"
+  ],
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": false
+    }
+  ]
+}

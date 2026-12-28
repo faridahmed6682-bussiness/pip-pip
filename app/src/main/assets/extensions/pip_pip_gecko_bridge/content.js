@@ -1,0 +1,624 @@
+(function () {
+  if (window.__pipPipBridgeInitialized) return;
+  window.__pipPipBridgeInitialized = true;
+
+  const NATIVE_APP = "pippip_bridge";
+  const SENSITIVE_RE =
+    /(pass(word|code)?|pwd|(^|[^a-z0-9])(pin|otp|2fa|mfa|totp|cvv|cvc|csc|iban|ssn)([^a-z0-9]|$)|one[-_\s]?time|verif(y|ication)[-_\s]?code|card[-_\s]?(num|holder)|cc[-_\s]?(num|csc|exp|number)|credit[-_\s]?card|debit[-_\s]?card|expir(y|ation)|exp[-_\s]?date|routing[-_\s]?num|social[-_\s]?sec|bank[-_\s]?account)/i;
+  const APPROVAL_RE =
+    /(pay|purchase|checkout|buy\s*now|place\s*order|order\s*now|confirm\s*order|transfer|send\s*money|send\s*payment|withdraw|submit|apply\s*now|final\s*submit|confirm\s*application|send\s*email|send\s*message|delete|remove\s*account|close\s*account|deactivate|sign\s*out|log\s*out|unsubscribe|পুলিশ|আবেদন\s*জমা|পেমেন্ট|পরিশোধ|কিনুন|অর্ডার\s*করুন|পাঠান|সাবমিট|জমা\s*দিন|নিশ্চিত\s*করুন|মুছে\s*ফেলুন|ডিলিট)/i;
+  const CAPTCHA_RE =
+    /(g-recaptcha|h-captcha|hcaptcha\.com|recaptcha\/api|challenges\.cloudflare\.com|cf-turnstile|cf-challenge|arkoselabs|funcaptcha|verify\s+you\s+are\s+human|i'?m\s+not\s+a\s+robot)/i;
+
+  function collectRoots(root, out, depth) {
+    if (!root || depth > 4) return;
+    out.push(root);
+    let all;
+    try {
+      all = root.querySelectorAll("*");
+    } catch (_) {
+      return;
+    }
+    for (let i = 0; i < all.length; i++) {
+      const el = all[i];
+      if (el.shadowRoot) {
+        collectRoots(el.shadowRoot, out, depth + 1);
+      }
+      if (el.tagName === "IFRAME") {
+        try {
+          const doc = el.contentDocument;
+          if (doc && doc.documentElement) {
+            collectRoots(doc, out, depth + 1);
+          }
+        } catch (_) {}
+      }
+    }
+  }
+
+  function findAgentElement(id) {
+    const roots = [];
+    collectRoots(document, roots, 0);
+    const selector = '[data-pip-agent-id="' + String(id) + '"]';
+    for (const r of roots) {
+      try {
+        const hit = r.querySelector(selector);
+        if (hit) return hit;
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  function getAccessibleLabel(el) {
+    if (!el) return "";
+    const ownerDoc = el.ownerDocument || document;
+    let raw = el.getAttribute("aria-label") || "";
+    if (!raw) {
+      const labelledBy = el.getAttribute("aria-labelledby");
+      if (labelledBy) {
+        raw = labelledBy
+          .split(/\s+/)
+          .map((id) => {
+            const node = ownerDoc.getElementById(id);
+            return node ? node.innerText || node.textContent || "" : "";
+          })
+          .filter(Boolean)
+          .join(" ");
+      }
+    }
+    if (
+      !raw &&
+      el.id &&
+      (el.tagName === "INPUT" ||
+        el.tagName === "TEXTAREA" ||
+        el.tagName === "SELECT")
+    ) {
+      try {
+        const lbl = ownerDoc.querySelector(
+          'label[for="' + CSS.escape(el.id) + '"]'
+        );
+        if (lbl) raw = lbl.innerText || lbl.textContent || "";
+      } catch (_) {}
+    }
+    if (
+      !raw &&
+      (el.tagName === "INPUT" ||
+        el.tagName === "TEXTAREA" ||
+        el.tagName === "SELECT")
+    ) {
+      const parentLabel = el.closest ? el.closest("label") : null;
+      if (parentLabel) raw = parentLabel.innerText || parentLabel.textContent || "";
+    }
+    if (
+      !raw &&
+      el.tagName !== "INPUT" &&
+      el.tagName !== "TEXTAREA" &&
+      el.tagName !== "SELECT"
+    ) {
+      raw = el.innerText || el.textContent || "";
+    }
+    if (!raw) {
+      raw =
+        el.getAttribute("placeholder") ||
+        el.getAttribute("title") ||
+        el.getAttribute("alt") ||
+        el.name ||
+        el.id ||
+        "";
+    }
+    return String(raw).replace(/\s+/g, " ").trim().slice(0, 120);
+  }
+
+  function normalizeLabel(raw) {
+    return String(raw || "")
+      .toLowerCase()
+      .replace(/[^\p{L}\p{M}\p{N}\s]/gu, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function labelsMatch(expected, actual) {
+    const e = normalizeLabel(expected);
+    if (!e) return true;
+    const a = normalizeLabel(actual);
+    if (!a) return false;
+    return a === e || a.includes(e) || e.includes(a);
+  }
+
+  function isSensitive(el) {
+    if (!el) return false;
+    const t = (el.getAttribute("type") || "").toLowerCase();
+    if (t === "password") return true;
+    const ac = (el.getAttribute("autocomplete") || "").toLowerCase();
+    if (
+      ac.includes("password") ||
+      ac.includes("cc-") ||
+      ac.includes("one-time-code")
+    ) {
+      return true;
+    }
+    const meta = [
+      el.name,
+      el.id,
+      el.getAttribute("placeholder"),
+      el.getAttribute("aria-label"),
+      getAccessibleLabel(el),
+    ]
+      .filter(Boolean)
+      .join(" ");
+    return SENSITIVE_RE.test(meta);
+  }
+
+  function isVisible(el) {
+    if (!el || !el.isConnected) return false;
+    try {
+      if (typeof el.checkVisibility === "function") {
+        if (
+          !el.checkVisibility({
+            checkOpacity: true,
+            checkVisibilityCSS: true,
+          })
+        ) {
+          return false;
+        }
+      }
+    } catch (_) {}
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return false;
+    try {
+      const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      const cs = win.getComputedStyle(el);
+      if (
+        !cs ||
+        cs.display === "none" ||
+        cs.visibility === "hidden" ||
+        parseFloat(cs.opacity || "1") <= 0.05
+      ) {
+        return false;
+      }
+    } catch (_) {}
+    return true;
+  }
+
+  function isDisabled(el) {
+    if (!el) return true;
+    if (el.disabled === true) return true;
+    return (el.getAttribute("aria-disabled") || "").toLowerCase() === "true";
+  }
+
+  function isInViewport(el) {
+    const rect = el.getBoundingClientRect();
+    const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+    const vw = win.innerWidth || document.documentElement.clientWidth || 0;
+    const vh = win.innerHeight || document.documentElement.clientHeight || 0;
+    return (
+      rect.bottom > 0 &&
+      rect.right > 0 &&
+      rect.top < vh &&
+      rect.left < vw &&
+      rect.width > 0 &&
+      rect.height > 0
+    );
+  }
+
+  function checkOcclusion(el) {
+    const rect = el.getBoundingClientRect();
+    const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+    const vw = win.innerWidth || document.documentElement.clientWidth || 0;
+    const vh = win.innerHeight || document.documentElement.clientHeight || 0;
+    const cx = Math.min(Math.max(rect.left + rect.width / 2, 1), Math.max(vw - 1, 1));
+    const cy = Math.min(Math.max(rect.top + rect.height / 2, 1), Math.max(vh - 1, 1));
+    const rootNode = el.getRootNode ? el.getRootNode() : el.ownerDocument;
+    const hitHost =
+      rootNode && typeof rootNode.elementFromPoint === "function"
+        ? rootNode
+        : el.ownerDocument || document;
+    let topEl = null;
+    try {
+      topEl = hitHost.elementFromPoint(cx, cy);
+    } catch (_) {}
+    if (!topEl || topEl === el || el.contains(topEl) || topEl.contains(el)) {
+      return { ok: true, cx, cy, blocker: "" };
+    }
+    const tag = (topEl.tagName || "overlay").toLowerCase();
+    const txt = String(
+      topEl.getAttribute("aria-label") ||
+        topEl.innerText ||
+        topEl.id ||
+        topEl.className ||
+        ""
+    )
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 60);
+    return {
+      ok: false,
+      cx,
+      cy,
+      blocker: tag + (txt ? ' "' + txt + '"' : ""),
+    };
+  }
+
+  function checkFreshness(el, expectedSnapId) {
+    if (!el) return "NOT_FOUND";
+    if (expectedSnapId > 0) {
+      const winSnap = Number(window.__pipPipSnapshotId || 0);
+      const elSnap = Number(el.getAttribute("data-pip-snap-id") || 0);
+      if (winSnap !== expectedSnapId || elSnap !== expectedSnapId) {
+        return "STALE_SNAPSHOT";
+      }
+    }
+    return "OK";
+  }
+
+  function setNativeValue(el, value) {
+    const tag = (el.tagName || "").toUpperCase();
+    if (tag === "INPUT") {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLInputElement.prototype,
+        "value"
+      )?.set;
+      if (setter) setter.call(el, value);
+      else el.value = value;
+    } else if (tag === "TEXTAREA") {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        "value"
+      )?.set;
+      if (setter) setter.call(el, value);
+      else el.value = value;
+    } else if (el.isContentEditable) {
+      el.textContent = value;
+    } else {
+      el.value = value;
+    }
+    el.dispatchEvent(new Event("input", { bubbles: true, cancelable: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true, cancelable: true }));
+  }
+
+  function takeSnapshot(snapshotId) {
+    window.__pipPipSnapshotId = snapshotId;
+    const htmlHead = (
+      document.documentElement ? document.documentElement.innerHTML : ""
+    ).slice(0, 12000);
+    const hasCaptchaIframe = !!document.querySelector(
+      'iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"], .cf-turnstile, .g-recaptcha, .h-captcha'
+    );
+    const captchaDetected =
+      hasCaptchaIframe ||
+      CAPTCHA_RE.test(htmlHead) ||
+      CAPTCHA_RE.test(
+        document.body ? (document.body.innerText || "").slice(0, 4000) : ""
+      );
+
+    const roots = [];
+    collectRoots(document, roots, 0);
+    const SEL =
+      'a, button, input, textarea, select, [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="checkbox"], [role="radio"], [role="option"], [role="switch"], [role="combobox"], [contenteditable="true"], [onclick]';
+
+    const inVp = [];
+    const offVp = [];
+    const seen = new Set();
+
+    for (const r of roots) {
+      let nodes;
+      try {
+        nodes = r.querySelectorAll(SEL);
+      } catch (_) {
+        continue;
+      }
+      for (const el of nodes) {
+        if (seen.has(el)) continue;
+        seen.add(el);
+        if (!isVisible(el)) continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.width < 4 || rect.height < 4) continue;
+        if (isInViewport(el)) {
+          inVp.push(el);
+        } else {
+          offVp.push(el);
+        }
+      }
+    }
+
+    const ordered = inVp.concat(offVp).slice(0, 90);
+    const elements = [];
+    for (let i = 0; i < ordered.length; i++) {
+      const el = ordered[i];
+      const id = i + 1;
+      el.setAttribute("data-pip-agent-id", String(id));
+      el.setAttribute("data-pip-snap-id", String(snapshotId));
+      const tag = (el.tagName || "").toLowerCase();
+      const role = (el.getAttribute("role") || "").toLowerCase();
+      const type = (el.getAttribute("type") || "").toLowerCase();
+      const sens = isSensitive(el);
+      const label = sens ? "" : getAccessibleLabel(el);
+      const item = {
+        id,
+        tag,
+        type,
+        label,
+        sensitive: sens,
+        requiresApproval: !sens && APPROVAL_RE.test(label),
+        role,
+        inViewport: isInViewport(el),
+        disabled: isDisabled(el),
+        required: !!el.required || el.getAttribute("aria-required") === "true",
+        hasValue: !sens && Boolean(el.value && String(el.value).length > 0),
+      };
+      if (typeof el.checked === "boolean") item.checked = el.checked;
+      const ariaExp = el.getAttribute("aria-expanded");
+      if (ariaExp === "true" || ariaExp === "false") {
+        item.expanded = ariaExp === "true";
+      }
+      if (tag === "select" && !sens && el.options) {
+        const opts = [];
+        for (let k = 0; k < Math.min(el.options.length, 15); k++) {
+          opts.push(String(el.options[k].text || el.options[k].value || "").trim());
+        }
+        item.options = opts;
+      }
+      elements.push(item);
+    }
+
+    const textExcerpt = document.body
+      ? String(document.body.innerText || "").replace(/\s+/g, " ").trim().slice(0, 2500)
+      : "";
+
+    return {
+      snapshot_id: snapshotId,
+      url: location.href || "",
+      title: document.title || "",
+      captcha_detected: captchaDetected,
+      elements,
+      visible_text: textExcerpt,
+    };
+  }
+
+  function captureFingerprint() {
+    const bodyText = document.body ? String(document.body.innerText || "") : "";
+    const elementCount = document.querySelectorAll("a, button, input, textarea, select").length;
+    return {
+      url: location.href || "",
+      readyState: document.readyState || "complete",
+      elementCount,
+      textLength: bodyText.length,
+      scrollY: Math.round(window.scrollY || 0),
+      scrollHeight: Math.round(document.documentElement ? document.documentElement.scrollHeight : 0),
+    };
+  }
+
+  function applyDarkMode(enabled) {
+    const id = "__pippip_dark_mode_style__";
+    const existing = document.getElementById(id);
+    if (!enabled) {
+      if (existing) existing.remove();
+      return { ok: true };
+    }
+    if (existing) return { ok: true };
+    const style = document.createElement("style");
+    style.id = id;
+    style.textContent =
+      ":root { color-scheme: dark !important; } html, body { background-color: #14161a; }";
+    (document.head || document.documentElement).appendChild(style);
+    return { ok: true };
+  }
+
+  function handleCommand(msg) {
+    const cmd = msg.cmd;
+    switch (cmd) {
+      case "snapshot":
+        return takeSnapshot(Number(msg.snapshotId || Date.now()));
+      case "fingerprint":
+        return captureFingerprint();
+      case "scroll": {
+        const dir = String(msg.direction || "down");
+        if (dir === "top") window.scrollTo({ top: 0, behavior: "smooth" });
+        else if (dir === "bottom")
+          window.scrollTo({
+            top: document.documentElement.scrollHeight,
+            behavior: "smooth",
+          });
+        else if (dir === "up")
+          window.scrollBy({
+            top: -Math.round(window.innerHeight * 0.78),
+            behavior: "smooth",
+          });
+        else
+          window.scrollBy({
+            top: Math.round(window.innerHeight * 0.78),
+            behavior: "smooth",
+          });
+        return { ok: true };
+      }
+      case "input_length": {
+        const el = findAgentElement(msg.targetId);
+        if (!el || isSensitive(el)) return { length: -1 };
+        const val = el.isContentEditable ? el.textContent || "" : el.value || "";
+        return { length: String(val).length };
+      }
+      case "click": {
+        const el = findAgentElement(msg.targetId);
+        const fresh = checkFreshness(el, Number(msg.snapshotId || 0));
+        if (fresh !== "OK") return { status: fresh };
+        if (isSensitive(el)) {
+          return {
+            status: "BLOCKED_SENSITIVE",
+            reason: "Refused clicking sensitive field",
+          };
+        }
+        if (isDisabled(el)) return { status: "DISABLED" };
+        const actualLabel = getAccessibleLabel(el);
+        if (!labelsMatch(msg.expectedLabel, actualLabel)) {
+          return {
+            status: "LABEL_MISMATCH",
+            expected: String(msg.expectedLabel || ""),
+            actual: actualLabel,
+          };
+        }
+        try {
+          el.scrollIntoView({ behavior: "instant", block: "center" });
+        } catch (_) {}
+        const occ = checkOcclusion(el);
+        if (!occ.ok) return { status: "OCCLUDED", blocker: occ.blocker };
+        const evtOpts = {
+          bubbles: true,
+          cancelable: true,
+          view: window,
+          clientX: occ.cx,
+          clientY: occ.cy,
+        };
+        try {
+          el.dispatchEvent(new PointerEvent("pointerdown", evtOpts));
+        } catch (_) {}
+        el.dispatchEvent(new MouseEvent("mousedown", evtOpts));
+        if (typeof el.focus === "function") {
+          try {
+            el.focus({ preventScroll: true });
+          } catch (_) {}
+        }
+        try {
+          el.dispatchEvent(new PointerEvent("pointerup", evtOpts));
+        } catch (_) {}
+        el.dispatchEvent(new MouseEvent("mouseup", evtOpts));
+        el.click();
+        return { status: "OK" };
+      }
+      case "type": {
+        const el = findAgentElement(msg.targetId);
+        const fresh = checkFreshness(el, Number(msg.snapshotId || 0));
+        if (fresh !== "OK") return { status: fresh };
+        if (isSensitive(el)) {
+          return {
+            status: "BLOCKED_SENSITIVE",
+            reason: "Blocked typing into sensitive field",
+          };
+        }
+        if (isDisabled(el)) return { status: "DISABLED" };
+        const actualLabel = getAccessibleLabel(el);
+        if (!labelsMatch(msg.expectedLabel, actualLabel)) {
+          return {
+            status: "LABEL_MISMATCH",
+            expected: String(msg.expectedLabel || ""),
+            actual: actualLabel,
+          };
+        }
+        try {
+          el.scrollIntoView({ behavior: "instant", block: "center" });
+        } catch (_) {}
+        const occ = checkOcclusion(el);
+        if (!occ.ok) return { status: "OCCLUDED", blocker: occ.blocker };
+        if (typeof el.focus === "function") {
+          try {
+            el.focus({ preventScroll: true });
+          } catch (_) {}
+        }
+        setNativeValue(el, String(msg.text || ""));
+        return { status: "OK" };
+      }
+      case "select": {
+        const el = findAgentElement(msg.targetId);
+        const fresh = checkFreshness(el, Number(msg.snapshotId || 0));
+        if (fresh !== "OK") return { status: fresh };
+        if (isSensitive(el)) {
+          return {
+            status: "BLOCKED_SENSITIVE",
+            reason: "Blocked modifying sensitive field",
+          };
+        }
+        if (isDisabled(el)) return { status: "DISABLED" };
+        const actualLabel = getAccessibleLabel(el);
+        if (!labelsMatch(msg.expectedLabel, actualLabel)) {
+          return {
+            status: "LABEL_MISMATCH",
+            expected: String(msg.expectedLabel || ""),
+            actual: actualLabel,
+          };
+        }
+        if ((el.tagName || "").toUpperCase() !== "SELECT" || !el.options) {
+          return { status: "OPTION_NOT_FOUND", requested: String(msg.value || "") };
+        }
+        const wanted = String(msg.value || "").trim().toLowerCase();
+        let matchIdx = -1;
+        for (let i = 0; i < el.options.length; i++) {
+          const opt = el.options[i];
+          const val = String(opt.value || "").trim().toLowerCase();
+          const txt = String(opt.text || "").trim().toLowerCase();
+          if (val === wanted || txt === wanted || txt.includes(wanted)) {
+            matchIdx = i;
+            break;
+          }
+        }
+        if (matchIdx < 0) {
+          return { status: "OPTION_NOT_FOUND", requested: String(msg.value || "") };
+        }
+        el.selectedIndex = matchIdx;
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+        return { status: "OK" };
+      }
+      case "dom_html": {
+        const html = document.documentElement
+          ? document.documentElement.outerHTML.slice(0, 6000)
+          : "";
+        return { html };
+      }
+      case "storage_info": {
+        try {
+          const ls = [];
+          for (let i = 0; i < Math.min(localStorage.length, 40); i++) {
+            const k = localStorage.key(i);
+            ls.push(k + " = " + String(localStorage.getItem(k) || "").slice(0, 120));
+          }
+          const info =
+            "Cookies:\n" +
+            (document.cookie || "(none)") +
+            "\n\nlocalStorage:\n" +
+            (ls.length ? ls.join("\n") : "(empty)");
+          return { info };
+        } catch (e) {
+          return { info: "Storage unavailable: " + String(e) };
+        }
+      }
+      case "dark_mode":
+        return applyDarkMode(Boolean(msg.enabled));
+      case "eval_js": {
+        try {
+          const fn = new Function("return (" + String(msg.code || "") + ")");
+          const res = fn();
+          return { result: res === undefined ? "undefined" : String(res) };
+        } catch (e) {
+          return { result: "Blocked or error: " + String(e) };
+        }
+      }
+      default:
+        return { error: "Unknown command: " + String(cmd) };
+    }
+  }
+
+  let port = null;
+  function connect() {
+    try {
+      port = browser.runtime.connectNative(NATIVE_APP);
+      port.onMessage.addListener((msg) => {
+        if (!msg || !msg.reqId) return;
+        let payload;
+        try {
+          payload = handleCommand(msg);
+        } catch (e) {
+          payload = { error: String(e) };
+        }
+        try {
+          port.postMessage({ reqId: msg.reqId, payload });
+        } catch (_) {}
+      });
+      port.onDisconnect.addListener(() => {
+        port = null;
+        setTimeout(connect, 800);
+      });
+    } catch (_) {
+      setTimeout(connect, 1200);
+    }
+  }
+
+  connect();
+})();

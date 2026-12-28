@@ -9,7 +9,7 @@ android {
 
     defaultConfig {
         applicationId = "com.farid.pippip"
-        minSdk = 24
+        minSdk = 26
         targetSdk = 36
         versionCode = (System.getenv("PIP_PIP_VERSION_CODE")?.toIntOrNull()) ?: 1
         versionName = System.getenv("PIP_PIP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.0.0"
@@ -93,6 +93,7 @@ dependencies {
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.compose.material.icons.extended)
     implementation(libs.androidx.datastore.preferences)
+    implementation(libs.mozilla.geckoview.arm64)
     debugImplementation(libs.androidx.compose.ui.tooling)
     testImplementation(libs.junit)
 }

@@ -3,9 +3,6 @@ package com.example.ui
 import android.app.Application
 import android.content.Context
 import android.net.Uri
-import android.webkit.CookieManager
-import android.webkit.WebStorage
-import android.webkit.WebView
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.BookmarkItem
@@ -24,7 +21,7 @@ import com.example.data.SearchEngine
 import com.example.data.ThemeMode
 import com.example.data.WebRtcPolicy
 import com.example.agent.AgentBackendClient
-import com.example.agent.AgentDomBridge
+import com.example.agent.AgentGeckoBridge
 import com.example.agent.AgentLoopGuard
 import com.example.agent.AgentSafetyGuard
 import com.example.agent.AgentStepAction
@@ -32,9 +29,11 @@ import com.example.agent.DomActionStatus
 import com.example.agent.PageDomSnapshot
 import com.example.engine.ContentBlocker
 import com.example.engine.ExtensionInstaller
+import com.example.engine.GeckoEngine
 import com.example.ui.components.AgentChatMessage
-import com.example.ui.components.ChromeWebViewConfig
 import com.example.ui.components.PendingAgentApproval
+import org.json.JSONObject
+import org.mozilla.geckoview.GeckoSession
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -119,7 +118,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     )
     val uiState: StateFlow<BrowserUiState> = _uiState.asStateFlow()
 
-    private val webViews = mutableMapOf<String, WebView>()
+    private val sessions = mutableMapOf<String, GeckoSession>()
 
     init {
         viewModelScope.launch {
@@ -134,6 +133,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 enhancedDarkMode = flags.firstOrNull { it.id == "darken-websites-checkbox-in-themes-setting" }?.enabled ?: settings.enhancedDarkMode
             )
 
+            GeckoEngine.applyRuntimeSettings(syncedSettings)
+
             _uiState.update { state ->
                 state.copy(
                     settings = syncedSettings,
@@ -147,17 +148,45 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun registerWebView(tabId: String, webView: WebView) {
-        webViews[tabId] = webView
+    fun registerSession(tabId: String, session: GeckoSession) {
+        sessions[tabId] = session
     }
 
-    fun unregisterWebView(tabId: String) {
-        webViews.remove(tabId)
+    fun replaceSession(tabId: String, fresh: GeckoSession) {
+        sessions.remove(tabId)?.let { GeckoEngine.detachSession(it) }
+        sessions[tabId] = fresh
     }
 
-    fun getWebView(tabId: String): WebView? = webViews[tabId]
+    fun openPopupSession(isIncognito: Boolean): GeckoSession {
+        val state = _uiState.value
+        val newTab = BrowserTab(
+            url = "about:blank",
+            title = if (isIncognito) "Incognito tab" else "New tab",
+            isIncognito = isIncognito
+        )
+        val session = GeckoEngine.createSession(
+            context = getApplication(),
+            settings = state.settings,
+            isIncognito = isIncognito,
+            isDesktopSite = false
+        )
+        sessions[newTab.id] = session
+        _uiState.update { s ->
+            s.copy(
+                tabs = s.tabs + newTab,
+                activeTabId = newTab.id,
+                showTabSwitcher = false,
+                showMenu = false,
+                showShieldPopup = false,
+                isIncognitoSwitcherFilter = isIncognito
+            )
+        }
+        return session
+    }
 
-    fun getActiveWebView(): WebView? = webViews[_uiState.value.activeTabId]
+    fun getSession(tabId: String): GeckoSession? = sessions[tabId]
+
+    fun getActiveSession(): GeckoSession? = sessions[_uiState.value.activeTabId]
 
     fun resolveInputToUrl(input: String): String {
         val trimmed = input.trim()
@@ -211,7 +240,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
 
         if (!isInternal) {
-            webViews[tab.id]?.loadUrl(url)
+            sessions[tab.id]?.loadUri(url)
             if (url == InternalUrls.DEVTOOLS) refreshDevToolsSnapshot()
         } else if (url == InternalUrls.DEVTOOLS) {
             refreshDevToolsSnapshot()
@@ -253,21 +282,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun closeTab(tabId: String) {
         val state = _uiState.value
-        val closing = state.tabs.firstOrNull { it.id == tabId }
-        webViews.remove(tabId)?.apply {
-            stopLoading()
-            if (closing?.isIncognito == true) {
-                clearCache(true)
-                clearHistory()
-                clearFormData()
-            }
-            destroy()
-        }
+        sessions.remove(tabId)?.let { GeckoEngine.detachSession(it) }
         val remaining = state.tabs.filterNot { it.id == tabId }
-        if (closing?.isIncognito == true && remaining.none { it.isIncognito }) {
-            // Wipe ephemeral cookies/cache when last Incognito tab closes without breaking normal tabs
-            runCatching { CookieManager.getInstance().flush() }
-        }
         if (remaining.isEmpty()) {
             val replacement = BrowserTab(isIncognito = false)
             _uiState.update {
@@ -289,15 +305,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val state = _uiState.value
         val toClose = state.tabs.filter { it.isIncognito == incognitoOnly }
         toClose.forEach { t ->
-            webViews.remove(t.id)?.apply {
-                stopLoading()
-                if (t.isIncognito) {
-                    clearCache(true)
-                    clearHistory()
-                    clearFormData()
-                }
-                destroy()
-            }
+            sessions.remove(t.id)?.let { GeckoEngine.detachSession(it) }
         }
         val remaining = state.tabs.filterNot { it.isIncognito == incognitoOnly }
         if (remaining.isEmpty()) {
@@ -314,9 +322,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun goBack() {
         val tab = _uiState.value.activeTab
-        val wv = webViews[tab.id]
-        if (!InternalUrls.isInternal(tab.url) && wv != null && wv.canGoBack()) {
-            wv.goBack()
+        val session = sessions[tab.id]
+        if (!InternalUrls.isInternal(tab.url) && session != null && tab.canGoBack) {
+            session.goBack()
         } else if (tab.url != InternalUrls.NEW_TAB) {
             navigate(InternalUrls.NEW_TAB)
         }
@@ -324,18 +332,18 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun goForward() {
         val tab = _uiState.value.activeTab
-        val wv = webViews[tab.id]
-        if (!InternalUrls.isInternal(tab.url) && wv != null && wv.canGoForward()) {
-            wv.goForward()
+        val session = sessions[tab.id]
+        if (!InternalUrls.isInternal(tab.url) && session != null && tab.canGoForward) {
+            session.goForward()
         }
     }
 
     fun reloadOrStop() {
         val tab = _uiState.value.activeTab
         if (InternalUrls.isInternal(tab.url)) return
-        val wv = webViews[tab.id] ?: return
+        val session = sessions[tab.id] ?: return
         if (tab.isLoading) {
-            wv.stopLoading()
+            session.stop()
             updateTabState(tab.id, isLoading = false, progress = 0)
         } else {
             _uiState.update { s ->
@@ -343,7 +351,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     tabs = s.tabs.map { if (it.id == tab.id) it.copy(blockedCount = 0, connectedDomains = emptySet()) else it }
                 )
             }
-            wv.reload()
+            session.reload()
         }
     }
 
@@ -470,17 +478,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             store.saveHistory(emptyList())
         }
-        runCatching {
-            CookieManager.getInstance().removeAllCookies(null)
-            CookieManager.getInstance().flush()
-            WebStorage.getInstance().deleteAllData()
-            webViews.values.forEach {
-                it.clearCache(true)
-                it.clearFormData()
-                it.clearHistory()
-            }
-            context.cacheDir.deleteRecursively()
-        }
+        GeckoEngine.clearAllBrowsingData()
+        runCatching { context.cacheDir.deleteRecursively() }
         _uiState.update {
             it.copy(
                 history = emptyList(),
@@ -501,16 +500,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 snackbarMessage = if (next) "Desktop site enabled" else "Mobile site restored"
             )
         }
-        webViews[tab.id]?.let { wv ->
-            wv.settings.userAgentString = ChromeWebViewConfig.buildUserAgent(
-                defaultUserAgent = android.webkit.WebSettings.getDefaultUserAgent(wv.context),
-                isDesktopSite = next
-            )
-            wv.settings.useWideViewPort = true
-            wv.settings.loadWithOverviewMode = true
-            wv.settings.layoutAlgorithm = android.webkit.WebSettings.LayoutAlgorithm.NORMAL
-            wv.settings.textZoom = 100
-            wv.reload()
+        sessions[tab.id]?.let { session ->
+            GeckoEngine.applyDesktopMode(session, next)
         }
     }
 
@@ -520,7 +511,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun setWebRtcPolicy(policy: WebRtcPolicy) {
         updateSettings { it.copy(webRtcPolicy = policy) }
-        showMessage("WebRTC IP policy: ${policy.label}")
+        showMessage("WebRTC / tracking policy: ${policy.label}")
     }
 
     fun setFilteringMode(mode: FilteringMode) {
@@ -532,14 +523,21 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val disabled = _uiState.value.settings.disabledHosts
         val next = if (disabled.contains(host)) disabled - host else disabled + host
         updateSettings { it.copy(disabledHosts = next) }
-        getActiveWebView()?.reload()
+        getActiveSession()?.reload()
     }
 
     fun setEnhancedDarkMode(enabled: Boolean) {
         updateSettings { it.copy(enhancedDarkMode = enabled) }
         toggleFlagInternal("darken-websites-checkbox-in-themes-setting", enabled)
-        val js = if (enabled) ContentBlocker.ENHANCED_DARK_MODE_JS else ContentBlocker.REMOVE_DARK_MODE_JS
-        webViews.values.forEach { it.evaluateJavascript(js, null) }
+        viewModelScope.launch {
+            sessions.values.forEach { session ->
+                GeckoEngine.sendBridgeCommand(
+                    session = session,
+                    cmd = "dark_mode",
+                    args = JSONObject().put("enabled", enabled)
+                )
+            }
+        }
     }
 
     fun setBottomToolbar(enabled: Boolean) {
@@ -550,15 +548,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun setExternalDownloadManager(enabled: Boolean) = updateSettings { it.copy(externalDownloadManager = enabled) }
     fun setBlockThirdPartyCookies(enabled: Boolean) {
         updateSettings { it.copy(blockThirdPartyCookies = enabled) }
-        webViews.values.forEach {
-            CookieManager.getInstance().setAcceptThirdPartyCookies(it, !enabled)
-        }
     }
     fun setDoNotTrack(enabled: Boolean) = updateSettings { it.copy(doNotTrack = enabled) }
     fun setHttpsOnly(enabled: Boolean) = updateSettings { it.copy(httpsOnly = enabled) }
     fun setJavaScriptEnabled(enabled: Boolean) {
         updateSettings { it.copy(javaScriptEnabled = enabled) }
-        webViews.values.forEach { it.settings.javaScriptEnabled = enabled }
+        sessions.values.forEach { it.settings.allowJavascript = enabled }
     }
     fun setJavaScriptOptimizer(enabled: Boolean) = updateSettings { it.copy(javaScriptOptimizer = enabled) }
     fun setDeveloperMode(enabled: Boolean) = updateSettings { it.copy(developerMode = enabled) }
@@ -567,6 +562,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private fun updateSettings(transform: (BrowserSettings) -> BrowserSettings) {
         _uiState.update { state ->
             val updated = transform(state.settings)
+            GeckoEngine.applyRuntimeSettings(updated)
             viewModelScope.launch { store.saveSettings(updated) }
             state.copy(settings = updated)
         }
@@ -672,22 +668,41 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun setShowFindBar(show: Boolean) {
         _uiState.update { it.copy(showFindBar = show, showMenu = false, findQuery = if (!show) "" else it.findQuery, findMatches = "") }
-        if (!show) getActiveWebView()?.clearMatches()
+        if (!show) getActiveSession()?.finder?.clear()
     }
 
     fun updateFindQuery(query: String) {
         _uiState.update { it.copy(findQuery = query) }
-        val wv = getActiveWebView() ?: return
+        val session = getActiveSession() ?: return
         if (query.isBlank()) {
-            wv.clearMatches()
+            session.finder.clear()
             _uiState.update { it.copy(findMatches = "") }
         } else {
-            wv.findAllAsync(query)
+            session.finder.find(query, 0).accept(
+                { res ->
+                    if (res != null) {
+                        val label = if (res.total == 0) "0/0" else "${res.current}/${res.total}"
+                        _uiState.update { it.copy(findMatches = label) }
+                    }
+                },
+                { }
+            )
         }
     }
 
     fun findNext(forward: Boolean) {
-        getActiveWebView()?.findNext(forward)
+        val query = _uiState.value.findQuery
+        if (query.isBlank()) return
+        val flags = if (forward) 0 else org.mozilla.geckoview.GeckoSession.FINDER_FIND_BACKWARDS
+        getActiveSession()?.finder?.find(query, flags)?.accept(
+            { res ->
+                if (res != null) {
+                    val label = if (res.total == 0) "0/0" else "${res.current}/${res.total}"
+                    _uiState.update { it.copy(findMatches = label) }
+                }
+            },
+            { }
+        )
     }
 
     fun updateFindMatches(activeOrdinal: Int, count: Int) {
@@ -697,8 +712,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun refreshDevToolsSnapshot() {
         val targetTab = _uiState.value.tabs.firstOrNull { !InternalUrls.isInternal(it.url) }
-        val wv = targetTab?.let { webViews[it.id] }
-        if (wv == null) {
+        val session = targetTab?.let { sessions[it.id] }
+        if (session == null) {
             _uiState.update {
                 it.copy(
                     inspectedDom = "<!-- Open a web page first, then reopen devtools://devtools to inspect its live DOM. -->",
@@ -708,29 +723,30 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             return
         }
 
-        wv.evaluateJavascript("document.documentElement.outerHTML.slice(0, 6000)") { raw ->
-            val unescaped = decodeJsString(raw)
-            _uiState.update { it.copy(inspectedDom = unescaped.ifBlank { "<html><!-- Empty document --></html>" }) }
-        }
-
-        wv.evaluateJavascript(
-            "(function(){try{var ls=[];for(var i=0;i<localStorage.length;i++){var k=localStorage.key(i);ls.push(k+' = '+localStorage.getItem(k));}return 'Cookies:\\n'+(document.cookie||'(none)')+'\\n\\nlocalStorage:\\n'+(ls.length?ls.join('\\n'):'(empty)');}catch(e){return 'Storage unavailable: '+e.message;}})()"
-        ) { raw ->
-            _uiState.update { it.copy(inspectedStorage = decodeJsString(raw)) }
+        viewModelScope.launch {
+            val html = GeckoEngine.sendBridgeCommand(session, "dom_html")?.optString("html").orEmpty()
+            _uiState.update { it.copy(inspectedDom = html.ifBlank { "<html><!-- Waiting for page bridge --></html>" }) }
+            val storage = GeckoEngine.sendBridgeCommand(session, "storage_info")?.optString("info").orEmpty()
+            _uiState.update { it.copy(inspectedStorage = storage.ifBlank { "Storage unavailable." }) }
         }
     }
 
     fun runConsoleJs(expression: String) {
         if (expression.isBlank()) return
         val targetTab = _uiState.value.tabs.firstOrNull { !InternalUrls.isInternal(it.url) }
-        val wv = targetTab?.let { webViews[it.id] }
+        val session = targetTab?.let { sessions[it.id] }
         recordConsoleMessage("CMD", "> $expression", "devtools", 0)
-        if (wv == null) {
+        if (session == null) {
             recordConsoleMessage("WARN", "Open an HTTP/HTTPS tab to execute JavaScript.", "devtools", 0)
             return
         }
-        wv.evaluateJavascript(expression) { result ->
-            recordConsoleMessage("LOG", decodeJsString(result).ifEmpty { "undefined" }, "devtools", 0)
+        viewModelScope.launch {
+            val res = GeckoEngine.sendBridgeCommand(
+                session = session,
+                cmd = "eval_js",
+                args = JSONObject().put("code", expression)
+            )
+            recordConsoleMessage("LOG", res?.optString("result").orEmpty().ifEmpty { "undefined" }, "devtools", 0)
         }
     }
 
@@ -811,13 +827,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun quickAgentSnapshot() {
-        val wv = getActiveWebView()
-        if (wv == null || InternalUrls.isInternal(_uiState.value.activeTab.url)) {
+        val session = getActiveSession()
+        if (session == null || InternalUrls.isInternal(_uiState.value.activeTab.url)) {
             appendAgentMessage("system", "Open an HTTP/HTTPS web page first to capture a sanitized DOM snapshot.")
             return
         }
         viewModelScope.launch {
-            val snap = AgentDomBridge.takeSnapshot(wv)
+            val snap = AgentGeckoBridge.takeSnapshot(session)
             if (snap == null) {
                 appendAgentMessage("system", "Could not capture DOM snapshot.")
                 return@launch
@@ -838,13 +854,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun quickAgentScroll(direction: String) {
-        val wv = getActiveWebView()
-        if (wv == null || InternalUrls.isInternal(_uiState.value.activeTab.url)) {
+        val session = getActiveSession()
+        if (session == null || InternalUrls.isInternal(_uiState.value.activeTab.url)) {
             appendAgentMessage("system", "Open a web page to scroll.")
             return
         }
         viewModelScope.launch {
-            AgentDomBridge.scrollPage(wv, direction)
+            AgentGeckoBridge.scrollPage(session, direction)
             appendAgentMessage("system", "Scrolled $direction.")
         }
     }
@@ -954,9 +970,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     _uiState.update { it.copy(agentStep = step) }
 
                     val tab = _uiState.value.activeTab
-                    val wv = getActiveWebView()
-                    val snapshot = if (wv != null && !InternalUrls.isInternal(tab.url)) {
-                        AgentDomBridge.takeSnapshot(wv)
+                    val session = getActiveSession()
+                    val snapshot = if (session != null && !InternalUrls.isInternal(tab.url)) {
+                        AgentGeckoBridge.takeSnapshot(session)
                     } else {
                         PageDomSnapshot(tab.url, tab.title, false, emptyList(), "")
                     } ?: PageDomSnapshot(tab.url, tab.title, false, emptyList(), "")
@@ -1052,7 +1068,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         snapshot: PageDomSnapshot?,
         bypassApproval: Boolean
     ): AgentActionResult {
-        val wv = getActiveWebView()
+        val session = getActiveSession()
         val targetEl = snapshot?.elements?.firstOrNull { it.id == decision.targetId }
         val targetLabel = targetEl?.label ?: decision.text.ifBlank { decision.url }
 
@@ -1081,8 +1097,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             }
         }
 
-        val beforeFp = if (wv != null && !InternalUrls.isInternal(_uiState.value.activeTab.url)) {
-            AgentDomBridge.captureFingerprint(wv)
+        val beforeFp = if (session != null && !InternalUrls.isInternal(_uiState.value.activeTab.url)) {
+            AgentGeckoBridge.captureFingerprint(session)
         } else {
             null
         }
@@ -1094,9 +1110,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     AgentActionResult.PausedOrBlocked
                 } else {
                     navigate(decision.url)
-                    delay(200L)
-                    val activeWv = getActiveWebView()
-                    val afterFp = activeWv?.let { AgentDomBridge.waitForDomStable(it, maxWaitMs = 4500L, quietMs = 600L) }
+                    delay(300L)
+                    val activeSession = getActiveSession()
+                    val afterFp = activeSession?.let { AgentGeckoBridge.waitForDomStable(it, maxWaitMs = 4500L, quietMs = 600L) }
                     val verification = AgentSafetyGuard.verifyActionOutcome(
                         action = "navigate",
                         before = beforeFp,
@@ -1106,16 +1122,16 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
             "scroll" -> {
-                if (wv == null) {
+                if (session == null) {
                     AgentActionResult.PausedOrBlocked
                 } else {
-                    val ok = AgentDomBridge.scrollPage(wv, decision.direction)
+                    val ok = AgentGeckoBridge.scrollPage(session, decision.direction)
                     if (!ok) {
                         AgentActionResult.Executed(
                             AgentSafetyGuard.ActionVerification(changed = false, summary = "Scroll command failed.")
                         )
                     } else {
-                        val afterFp = AgentDomBridge.waitForDomStable(wv, maxWaitMs = 2500L, quietMs = 450L)
+                        val afterFp = AgentGeckoBridge.waitForDomStable(session, maxWaitMs = 2500L, quietMs = 450L)
                         AgentActionResult.Executed(
                             AgentSafetyGuard.verifyActionOutcome(
                                 action = "scroll",
@@ -1127,20 +1143,20 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
             "click" -> {
-                if (wv == null) {
+                if (session == null) {
                     AgentActionResult.PausedOrBlocked
                 } else {
                     val expectedLabel = decision.expectedLabel.ifBlank { targetEl?.label.orEmpty() }
                     when (
-                        val status = AgentDomBridge.clickElementGuarded(
-                            webView = wv,
+                        val status = AgentGeckoBridge.clickElementGuarded(
+                            session = session,
                             snapshotId = snapshot?.snapshotId ?: 0L,
                             targetId = decision.targetId,
                             expectedLabel = expectedLabel
                         )
                     ) {
                         is DomActionStatus.Success -> {
-                            val afterFp = AgentDomBridge.waitForDomStable(wv, maxWaitMs = 4000L, quietMs = 550L)
+                            val afterFp = AgentGeckoBridge.waitForDomStable(session, maxWaitMs = 4000L, quietMs = 550L)
                             AgentActionResult.Executed(
                                 AgentSafetyGuard.verifyActionOutcome(
                                     action = "click",
@@ -1158,14 +1174,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     appendAgentMessage("safety", "Blocked typing into sensitive field (password/OTP/card).", badge = "BLOCKED")
                     return AgentActionResult.PausedOrBlocked
                 }
-                if (wv == null) {
+                if (session == null) {
                     AgentActionResult.PausedOrBlocked
                 } else {
                     val expectedLabel = decision.expectedLabel.ifBlank { targetEl?.label.orEmpty() }
-                    val beforeLen = AgentDomBridge.getInputLength(wv, decision.targetId)
+                    val beforeLen = AgentGeckoBridge.getInputLength(session, decision.targetId)
                     when (
-                        val status = AgentDomBridge.typeIntoElementGuarded(
-                            webView = wv,
+                        val status = AgentGeckoBridge.typeIntoElementGuarded(
+                            session = session,
                             snapshotId = snapshot?.snapshotId ?: 0L,
                             targetId = decision.targetId,
                             text = decision.text,
@@ -1173,8 +1189,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         )
                     ) {
                         is DomActionStatus.Success -> {
-                            val afterFp = AgentDomBridge.waitForDomStable(wv, maxWaitMs = 2200L, quietMs = 450L)
-                            val afterLen = AgentDomBridge.getInputLength(wv, decision.targetId)
+                            val afterFp = AgentGeckoBridge.waitForDomStable(session, maxWaitMs = 2200L, quietMs = 450L)
+                            val afterLen = AgentGeckoBridge.getInputLength(session, decision.targetId)
                             AgentActionResult.Executed(
                                 AgentSafetyGuard.verifyActionOutcome(
                                     action = "type",
@@ -1194,13 +1210,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     appendAgentMessage("safety", "Blocked modifying sensitive field (password/OTP/card).", badge = "BLOCKED")
                     return AgentActionResult.PausedOrBlocked
                 }
-                if (wv == null) {
+                if (session == null) {
                     AgentActionResult.PausedOrBlocked
                 } else {
                     val expectedLabel = decision.expectedLabel.ifBlank { targetEl?.label.orEmpty() }
                     when (
-                        val status = AgentDomBridge.selectOptionGuarded(
-                            webView = wv,
+                        val status = AgentGeckoBridge.selectOptionGuarded(
+                            session = session,
                             snapshotId = snapshot?.snapshotId ?: 0L,
                             targetId = decision.targetId,
                             valueOrLabel = decision.text,
@@ -1208,7 +1224,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         )
                     ) {
                         is DomActionStatus.Success -> {
-                            val afterFp = AgentDomBridge.waitForDomStable(wv, maxWaitMs = 2200L, quietMs = 450L)
+                            val afterFp = AgentGeckoBridge.waitForDomStable(session, maxWaitMs = 2200L, quietMs = 450L)
                             AgentActionResult.Executed(
                                 AgentSafetyGuard.verifyActionOutcome(
                                     action = "select",
@@ -1303,8 +1319,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         agentJob?.cancel()
-        webViews.values.forEach { it.destroy() }
-        webViews.clear()
+        sessions.values.forEach { GeckoEngine.detachSession(it) }
+        sessions.clear()
         super.onCleared()
     }
 }

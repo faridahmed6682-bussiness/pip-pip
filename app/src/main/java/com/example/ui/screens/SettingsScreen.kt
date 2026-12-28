@@ -109,7 +109,7 @@ fun SettingsScreen(
                     HorizontalDivider()
                     ToggleSettingRow(
                         title = "Block third-party cookies",
-                        subtitle = "Prevent cross-site tracking cookies in WebView.",
+                        subtitle = "Isolate cross-site cookies with Total Cookie Protection.",
                         checked = settings.blockThirdPartyCookies,
                         onCheckedChange = onSetBlockThirdPartyCookies
                     )
