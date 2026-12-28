@@ -23,7 +23,9 @@ data class AgentStepAction(
     val plan: List<String> = emptyList(),
     val activePlanIndex: Int = -1,
     val batch: List<AgentBatchItem> = emptyList(),
-    val requestVisionNext: Boolean = false
+    val requestVisionNext: Boolean = false,
+    val x: Float = -1f,
+    val y: Float = -1f
 )
 
 /**
@@ -52,6 +54,7 @@ object AgentBackendClient {
 
         Available actions:
           - click / type / select: ALWAYS include "expectedLabel" matching the element label from the snapshot.
+          - click_xy: normalized viewport tap ("x": 0.0-1.0, "y": 0.0-1.0) ONLY when a canvas/map/custom control has no [id] and a screenshot is attached.
           - press_key: "key" one of "Enter"|"Escape"|"Tab"|"Backspace"|"ArrowDown"|"ArrowUp".
           - scroll: "direction" one of "down"|"up"|"top"|"bottom".
           - navigate: "url" (http/https only).
@@ -61,7 +64,7 @@ object AgentBackendClient {
 
         Planning: on step 1 or when goal changes, return a short "plan" array (2-6 steps) and "activePlanIndex" (0-based).
         Respond strictly with a single JSON object:
-        {"action":"click|type|select|press_key|scroll|navigate|back|forward|reload|read_page|batch|done|handoff","targetId":1,"expectedLabel":"Next","text":"","url":"","key":"","direction":"down","plan":["Open page"],"activePlanIndex":0,"batch":[],"requestVisionNext":false,"thought":"short status"}
+        {"action":"click|click_xy|type|select|press_key|scroll|navigate|back|forward|reload|read_page|batch|done|handoff","targetId":1,"x":-1,"y":-1,"expectedLabel":"Next","text":"","url":"","key":"","direction":"down","plan":["Open page"],"activePlanIndex":0,"batch":[],"requestVisionNext":false,"thought":"short status"}
     """.trimIndent()
 
     fun isConfigured(config: AgentKeySnapshot = AgentKeyVault.getCached()): Boolean {
@@ -104,7 +107,7 @@ object AgentBackendClient {
             put("page_url", snapshot.url)
             put("page_title", snapshot.title)
             put("plan", planArr)
-            put("history", JSONArray(historySummaries.takeLast(10)))
+            put("history", JSONArray(AgentActionCacheLogic.compressHistory(historySummaries, maxRecent = 8)))
             put("untrusted_dom", wrappedDom)
             if (extractedPageText.isNotBlank()) {
                 put("untrusted_extracted_text", AgentSafetyGuard.wrapUntrustedPageData(extractedPageText, nonce = "pip_extract"))
@@ -252,7 +255,7 @@ object AgentBackendClient {
         Result.failure(IllegalStateException("Could not reach ${provider.label}: ${errs.take(3).joinToString(", ")}"))
     }
 
-    private class ProviderHttpException(val statusCode: Int, message: String) : Exception(message)
+    internal class ProviderHttpException(val statusCode: Int, message: String) : Exception(message)
 
     private fun callGeminiDirect(
         apiKey: String,
@@ -394,7 +397,7 @@ object AgentBackendClient {
         parseActionResponse(extractJsonObject(body))
     }
 
-    private fun executeJsonPost(
+    internal fun executeJsonPost(
         url: String,
         body: String,
         headers: Map<String, String>
@@ -489,7 +492,9 @@ object AgentBackendClient {
             plan = planTitles,
             activePlanIndex = json.optInt("activePlanIndex", json.optInt("active_plan_index", -1)),
             batch = batchItems,
-            requestVisionNext = json.optBoolean("requestVisionNext", json.optBoolean("request_vision_next", false))
+            requestVisionNext = json.optBoolean("requestVisionNext", json.optBoolean("request_vision_next", false)),
+            x = json.optDouble("x", -1.0).let { if (it.isNaN()) -1f else it.toFloat() },
+            y = json.optDouble("y", -1.0).let { if (it.isNaN()) -1f else it.toFloat() }
         )
     }
 }

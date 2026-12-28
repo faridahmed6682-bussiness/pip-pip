@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -57,6 +58,8 @@ fun TabSwitcherScreen(
     onCloseAll: (Boolean) -> Unit,
     onNewTab: (Boolean) -> Unit,
     onDismiss: () -> Unit,
+    recentlyClosedTabs: List<BrowserTab> = emptyList(),
+    onReopenClosedTab: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val regularCount = tabs.count { !it.isIncognito }
@@ -206,6 +209,47 @@ fun TabSwitcherScreen(
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+            }
+
+            // Recently closed non-Incognito tab quick restore
+            val latestClosed = recentlyClosedTabs.firstOrNull()
+            if (!showingIncognito && latestClosed != null) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 6.dp)
+                        .clickable { onReopenClosedTab() }
+                        .testTag("switcher_reopen_closed_tab"),
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Restore,
+                            contentDescription = "Reopen closed tab",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Reopen closed tab (${recentlyClosedTabs.size})",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = latestClosed.title.ifBlank { latestClosed.url },
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                 }

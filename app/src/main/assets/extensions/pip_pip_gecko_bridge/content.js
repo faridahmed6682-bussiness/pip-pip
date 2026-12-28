@@ -816,6 +816,81 @@
           return { info: "Storage unavailable: " + String(e) };
         }
       }
+      case "dismiss_overlays": {
+        const containerRe = /(cookie|consent|gdpr|onetrust|cybot|didomi|qc-cmp|truste|cc-banner|cc-window|privacy-banner)/i;
+        const safeBtnRe = /^(accept(\s+all|\s+cookies|\s+and\s+continue)?|agree|i\s+agree|got\s+it|ok|okay|allow\s+all|dismiss|continue|close|accept\s*&\s*close|no\s+thanks|skip|গ্রহণ\s*করুন|বুঝেছি|ঠিক\s*আছে)$/i;
+        const roots = [];
+        collectRoots(document, roots, 0);
+        for (const r of roots) {
+          let btns;
+          try {
+            btns = r.querySelectorAll('button, [role="button"], a');
+          } catch (_) {
+            continue;
+          }
+          for (let i = 0; i < btns.length; i++) {
+            const el = btns[i];
+            if (isDisabled(el) || isSensitive(el)) continue;
+            const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+            if (!rect || rect.width < 12 || rect.height < 12) continue;
+            const label = getAccessibleLabel(el);
+            if (!label || !safeBtnRe.test(label.trim())) continue;
+            if (APPROVAL_RE.test(label) || SENSITIVE_RE.test(label)) continue;
+            let inConsent = false;
+            let node = el;
+            let hops = 0;
+            while (node && hops < 7) {
+              const marker = String(node.id || "") + " " + String(node.className || "") + " " + String(node.getAttribute ? node.getAttribute("aria-label") || "" : "");
+              if (containerRe.test(marker)) {
+                inConsent = true;
+                break;
+              }
+              node = node.parentElement;
+              hops++;
+            }
+            if (!inConsent) continue;
+            try {
+              el.click();
+              return { dismissed: true, label: label.slice(0, 60) };
+            } catch (_) {}
+          }
+        }
+        return { dismissed: false, label: "" };
+      }
+      case "click_xy": {
+        const nx = Number(msg.x);
+        const ny = Number(msg.y);
+        if (!Number.isFinite(nx) || !Number.isFinite(ny) || nx < 0 || nx > 1 || ny < 0 || ny > 1) {
+          return { status: "NOT_FOUND" };
+        }
+        const px = Math.round(nx * (window.innerWidth || 1));
+        const py = Math.round(ny * (window.innerHeight || 1));
+        let el = document.elementFromPoint(px, py);
+        let depth = 0;
+        while (el && el.shadowRoot && typeof el.shadowRoot.elementFromPoint === "function" && depth < 4) {
+          const inner = el.shadowRoot.elementFromPoint(px, py);
+          if (!inner || inner === el) break;
+          el = inner;
+          depth++;
+        }
+        if (!el) return { status: "NOT_FOUND" };
+        if (isSensitive(el)) {
+          return { status: "BLOCKED_SENSITIVE", reason: "Blocked visual click on sensitive field" };
+        }
+        const label = getAccessibleLabel(el);
+        if (APPROVAL_RE.test(label)) {
+          return { status: "APPROVAL_REQUIRED", label: label || "Action" };
+        }
+        try {
+          const opts = { bubbles: true, cancelable: true, view: window, clientX: px, clientY: py };
+          el.dispatchEvent(new MouseEvent("mousedown", opts));
+          el.dispatchEvent(new MouseEvent("mouseup", opts));
+          el.dispatchEvent(new MouseEvent("click", opts));
+        } catch (_) {
+          try { el.click(); } catch (__) { return { status: "NOT_FOUND" }; }
+        }
+        return { status: "OK", label: label.slice(0, 60), tag: String(el.tagName || "").toLowerCase() };
+      }
       case "dark_mode":
         return applyDarkMode(Boolean(msg.enabled));
       case "eval_js": {

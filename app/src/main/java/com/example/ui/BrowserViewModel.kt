@@ -24,20 +24,28 @@ import com.example.data.OfflineQueueItem
 import com.example.data.SearchEngine
 import com.example.data.ThemeMode
 import com.example.data.WebRtcPolicy
+import com.example.agent.AgentActionCacheLogic
+import com.example.agent.AgentActionCacheStore
 import com.example.agent.AgentBackendClient
 import com.example.agent.AgentBatchItem
 import com.example.agent.AgentGeckoBridge
 import com.example.agent.AgentKeySnapshot
 import com.example.agent.AgentKeyVault
 import com.example.agent.AgentLoopGuard
+import com.example.agent.CachedAgentAction
 import com.example.agent.AgentPlanStep
 import com.example.agent.AgentSafetyGuard
 import com.example.agent.AgentStepAction
 import com.example.agent.AgentTaskCheckpoint
 import com.example.agent.AiProvider
+import com.example.agent.AgentExecutionMode
+import com.example.agent.AgentResearchClient
+import com.example.agent.AgentResearchLogic
+import com.example.agent.BgAgentTabProgress
 import com.example.agent.DomActionStatus
 import com.example.agent.PageDomSnapshot
 import com.example.agent.ReadablePageContent
+import com.example.agent.ResearchSource
 import com.example.engine.ContentBlocker
 import com.example.engine.ExtensionInstaller
 import com.example.engine.GeckoEngine
@@ -45,14 +53,21 @@ import com.example.ui.components.AgentChatMessage
 import com.example.ui.components.PendingAgentApproval
 import org.json.JSONObject
 import org.mozilla.geckoview.GeckoSession
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 data class BrowserUiState(
     val tabs: List<BrowserTab> = listOf(BrowserTab()),
@@ -86,6 +101,9 @@ data class BrowserUiState(
     val agentPendingApproval: PendingAgentApproval? = null,
     val agentPlanSteps: List<AgentPlanStep> = emptyList(),
     val agentResumableCheckpoint: AgentTaskCheckpoint? = null,
+    val agentMode: AgentExecutionMode = AgentExecutionMode.AUTO,
+    val bgAgentTabs: List<BgAgentTabProgress> = emptyList(),
+    val agentSources: List<ResearchSource> = emptyList(),
     // Companion, offline queue, reader mode & download manager state
     val isOffline: Boolean = false,
     val offlineQueue: List<OfflineQueueItem> = emptyList(),
@@ -98,7 +116,10 @@ data class BrowserUiState(
     val aiKeyConfig: AgentKeySnapshot = AgentKeySnapshot(),
     val aiTestingProvider: AiProvider? = null,
     val aiTestStatus: String? = null,
-    val aiTestSucceeded: Boolean? = null
+    val aiTestSucceeded: Boolean? = null,
+    // Recently closed non-incognito tabs & action cache count
+    val recentlyClosedTabs: List<BrowserTab> = emptyList(),
+    val actionCacheCount: Int = 0
 ) {
     val activeTab: BrowserTab
         get() = tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
@@ -157,6 +178,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             val offlineQueue = store.loadOfflineQueue()
             val downloads = store.loadDownloads()
             val aiKeyConfig = AgentKeyVault.load(application.applicationContext)
+            val cachedActions = AgentActionCacheStore.load(application.applicationContext)
 
             val syncedSettings = settings.copy(
                 bottomToolbar = flags.firstOrNull { it.id == "android-bottom-bar" }?.enabled ?: settings.bottomToolbar,
@@ -175,6 +197,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     offlineQueue = offlineQueue,
                     downloads = downloads,
                     aiKeyConfig = aiKeyConfig,
+                    actionCacheCount = cachedActions.size,
                     agentResumableCheckpoint = savedCheckpoint,
                     agentPlanSteps = savedCheckpoint?.plan.orEmpty(),
                     initialized = true
@@ -319,7 +342,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun closeTab(tabId: String) {
         val state = _uiState.value
+        val closingTab = state.tabs.firstOrNull { it.id == tabId }
         sessions.remove(tabId)?.let { GeckoEngine.detachSession(it) }
+        val updatedClosed = if (closingTab != null && !closingTab.isIncognito && !InternalUrls.isInternal(closingTab.url)) {
+            (listOf(closingTab.copy(isLoading = false, progress = 0)) + state.recentlyClosedTabs).take(12)
+        } else {
+            state.recentlyClosedTabs
+        }
         val remaining = state.tabs.filterNot { it.id == tabId }
         if (remaining.isEmpty()) {
             val replacement = BrowserTab(isIncognito = false)
@@ -327,20 +356,43 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 it.copy(
                     tabs = listOf(replacement),
                     activeTabId = replacement.id,
-                    isIncognitoSwitcherFilter = false
+                    isIncognitoSwitcherFilter = false,
+                    recentlyClosedTabs = updatedClosed
                 )
             }
         } else {
             val newActive = if (state.activeTabId == tabId) remaining.last().id else state.activeTabId
             _uiState.update {
-                it.copy(tabs = remaining, activeTabId = newActive)
+                it.copy(tabs = remaining, activeTabId = newActive, recentlyClosedTabs = updatedClosed)
             }
+        }
+    }
+
+    fun reopenClosedTab() {
+        val state = _uiState.value
+        val target = state.recentlyClosedTabs.firstOrNull() ?: return
+        val restored = target.copy(id = java.util.UUID.randomUUID().toString(), isLoading = false, progress = 0)
+        _uiState.update {
+            it.copy(
+                tabs = it.tabs + restored,
+                activeTabId = restored.id,
+                recentlyClosedTabs = it.recentlyClosedTabs.drop(1),
+                showTabSwitcher = false,
+                isIncognitoSwitcherFilter = false,
+                snackbarMessage = "Restored ${restored.title}"
+            )
         }
     }
 
     fun closeAllTabs(incognitoOnly: Boolean) {
         val state = _uiState.value
         val toClose = state.tabs.filter { it.isIncognito == incognitoOnly }
+        val updatedClosed = if (!incognitoOnly) {
+            val saveable = toClose.filter { !InternalUrls.isInternal(it.url) }.map { it.copy(isLoading = false, progress = 0) }
+            (saveable.reversed() + state.recentlyClosedTabs).take(12)
+        } else {
+            state.recentlyClosedTabs
+        }
         toClose.forEach { t ->
             sessions.remove(t.id)?.let { GeckoEngine.detachSession(it) }
         }
@@ -348,11 +400,16 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         if (remaining.isEmpty()) {
             val replacement = BrowserTab()
             _uiState.update {
-                it.copy(tabs = listOf(replacement), activeTabId = replacement.id, isIncognitoSwitcherFilter = false)
+                it.copy(
+                    tabs = listOf(replacement),
+                    activeTabId = replacement.id,
+                    isIncognitoSwitcherFilter = false,
+                    recentlyClosedTabs = updatedClosed
+                )
             }
         } else {
             val nextId = if (remaining.any { it.id == state.activeTabId }) state.activeTabId else remaining.last().id
-            _uiState.update { it.copy(tabs = remaining, activeTabId = nextId) }
+            _uiState.update { it.copy(tabs = remaining, activeTabId = nextId, recentlyClosedTabs = updatedClosed) }
         }
         showMessage(if (incognitoOnly) "Closed all Incognito tabs" else "Closed all tabs")
     }
@@ -998,6 +1055,20 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private var activeExtractedText: String = ""
     private var requestVisionNextStep: Boolean = false
     private val loopGuard = AgentLoopGuard()
+    private val activeBgSessions = CopyOnWriteArrayList<GeckoSession>()
+
+    fun setAgentMode(mode: AgentExecutionMode) {
+        _uiState.update { it.copy(agentMode = mode) }
+    }
+
+    private fun closeAllBgAgentSessions() {
+        val snapshot = activeBgSessions.toList()
+        activeBgSessions.clear()
+        if (snapshot.isEmpty()) return
+        viewModelScope.launch(Dispatchers.Main.immediate) {
+            snapshot.forEach { bg -> GeckoEngine.detachSession(bg) }
+        }
+    }
 
     private sealed interface AgentActionResult {
         data object PausedOrBlocked : AgentActionResult
@@ -1133,6 +1204,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun stopAgent() {
         agentJob?.cancel()
         agentJob = null
+        closeAllBgAgentSessions()
         pendingApprovalAction = null
         pendingApprovalSnapshot = null
         requestVisionNextStep = false
@@ -1144,10 +1216,18 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             it.copy(
                 agentRunning = false,
                 agentCaptchaHandover = false,
-                agentPendingApproval = null
+                agentPendingApproval = null,
+                bgAgentTabs = it.bgAgentTabs.map { t ->
+                    if (t.status == BgAgentTabProgress.Status.LOADING ||
+                        t.status == BgAgentTabProgress.Status.EXTRACTING ||
+                        t.status == BgAgentTabProgress.Status.QUEUED
+                    ) {
+                        t.copy(status = BgAgentTabProgress.Status.FAILED)
+                    } else t
+                }
             )
         }
-        appendAgentMessage("system", "Agent stopped. Task checkpoint saved.", badge = "STOPPED")
+        appendAgentMessage("system", "Agent stopped. Background tabs closed & RAM freed.", badge = "STOPPED")
     }
 
     fun quickAgentSnapshot() {
@@ -1224,6 +1304,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
 
         agentJob?.cancel()
+        closeAllBgAgentSessions()
         activeAgentGoal = normalizedGoal
         activeAgentHistory.clear()
         activeAgentPlan = emptyList()
@@ -1232,6 +1313,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         loopGuard.reset()
         pendingApprovalAction = null
         pendingApprovalSnapshot = null
+
+        val activeIsInternal = InternalUrls.isInternal(_uiState.value.activeTab.url)
+        val resolvedMode = AgentResearchLogic.resolveExecutionMode(
+            goal = normalizedGoal,
+            selectedMode = _uiState.value.agentMode,
+            activeTabIsInternal = activeIsInternal
+        )
+
         appendAgentMessage("user", normalizedGoal)
         _uiState.update {
             it.copy(
@@ -1240,11 +1329,255 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 agentPlanSteps = emptyList(),
                 agentResumableCheckpoint = null,
                 agentCaptchaHandover = false,
-                agentPendingApproval = null
+                agentPendingApproval = null,
+                bgAgentTabs = emptyList(),
+                agentSources = emptyList()
             )
         }
-        persistAgentCheckpoint(AgentTaskCheckpoint.Status.RUNNING, step = 0)
-        launchAgentLoop(startStep = 1)
+
+        when (resolvedMode) {
+            AgentExecutionMode.CHAT_RESEARCH -> launchChatResearch(normalizedGoal)
+            AgentExecutionMode.MULTI_TAB -> launchMultiTabBackgroundAgent(normalizedGoal)
+            else -> {
+                persistAgentCheckpoint(AgentTaskCheckpoint.Status.RUNNING, step = 0)
+                launchAgentLoop(startStep = 1)
+            }
+        }
+    }
+
+    private fun launchChatResearch(goal: String) {
+        agentJob = viewModelScope.launch {
+            try {
+                appendAgentMessage(
+                    role = "system",
+                    text = "Running low-token Chat Research (0 extra GeckoView tabs)…",
+                    badge = "FAST RESEARCH"
+                )
+                val result = AgentResearchClient.runFastChatResearch(
+                    goal = goal,
+                    keyConfig = _uiState.value.aiKeyConfig,
+                    onProgress = { status ->
+                        _uiState.update { it.copy(agentStep = (it.agentStep + 1).coerceAtMost(3)) }
+                        appendAgentMessage("system", status)
+                    }
+                )
+                result.onSuccess { res ->
+                    _uiState.update {
+                        it.copy(
+                            agentRunning = false,
+                            agentSources = res.sources
+                        )
+                    }
+                    val modelTag = if (res.providerUsed.isNotBlank()) " • ${res.providerUsed}/${res.modelUsed}" else ""
+                    appendAgentMessage("agent", res.answer, badge = "${res.methodLabel}$modelTag")
+                }.onFailure { err ->
+                    _uiState.update { it.copy(agentRunning = false) }
+                    appendAgentMessage(
+                        role = "safety",
+                        text = err.message ?: "Chat research failed.",
+                        badge = "RESEARCH"
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                _uiState.update { it.copy(agentRunning = false) }
+                appendAgentMessage("safety", "Research error: ${t.message ?: "unknown"}", badge = "ERROR")
+            }
+        }
+    }
+
+    private fun launchMultiTabBackgroundAgent(goal: String) {
+        val isIncognito = _uiState.value.activeTab.isIncognito
+        val settingsSnapshot = _uiState.value.settings
+        val keyConfig = _uiState.value.aiKeyConfig
+        agentJob = viewModelScope.launch {
+            try {
+                appendAgentMessage(
+                    role = "system",
+                    text = "Discovering up to ${AgentResearchLogic.MAX_BG_AGENT_TABS} URLs for parallel background tabs…",
+                    badge = "MULTI-TAB (≤${AgentResearchLogic.MAX_BG_AGENT_TABS})"
+                )
+                val targets = AgentResearchClient.discoverUrls(goal, AgentResearchLogic.MAX_BG_AGENT_TABS)
+                if (targets.isEmpty()) {
+                    _uiState.update { it.copy(agentRunning = false) }
+                    appendAgentMessage("safety", "Could not find public URLs to open in background tabs.", badge = "MULTI-TAB")
+                    return@launch
+                }
+
+                val initialProgress = targets.mapIndexed { idx, src ->
+                    BgAgentTabProgress(
+                        index = idx,
+                        url = src.url,
+                        title = src.title.ifBlank { AgentResearchLogic.hostLabel(src.url) },
+                        status = BgAgentTabProgress.Status.QUEUED
+                    )
+                }
+                _uiState.update { it.copy(bgAgentTabs = initialProgress, agentStep = 1) }
+
+                val extracted = targets.mapIndexed { idx, src ->
+                    async {
+                        extractInBackgroundGeckoTab(
+                            index = idx,
+                            source = src,
+                            settings = settingsSnapshot,
+                            isIncognito = isIncognito
+                        )
+                    }
+                }.awaitAll().filterNotNull()
+
+                if (extracted.isEmpty()) {
+                    _uiState.update { it.copy(agentRunning = false) }
+                    appendAgentMessage("safety", "Background tabs could not extract readable content. Try Chat Research mode.", badge = "MULTI-TAB")
+                    return@launch
+                }
+
+                _uiState.update { it.copy(agentStep = 2) }
+                appendAgentMessage(
+                    role = "system",
+                    text = "Extracted ${extracted.size} background tabs & freed RAM. Synthesizing in 1 LLM call…",
+                    badge = "SYNTHESIS"
+                )
+                val summary = AgentResearchClient.synthesizeExtractedPages(
+                    goal = goal,
+                    sources = extracted,
+                    keyConfig = keyConfig,
+                    methodLabel = "MULTI-TAB • ${extracted.size} BG TABS (CLOSED)"
+                )
+                summary.onSuccess { res ->
+                    _uiState.update {
+                        it.copy(
+                            agentRunning = false,
+                            agentStep = 3,
+                            agentSources = res.sources
+                        )
+                    }
+                    val modelTag = if (res.providerUsed.isNotBlank()) " • ${res.providerUsed}/${res.modelUsed}" else ""
+                    appendAgentMessage("agent", res.answer, badge = "${res.methodLabel}$modelTag")
+                }.onFailure { err ->
+                    _uiState.update { it.copy(agentRunning = false) }
+                    appendAgentMessage("safety", err.message ?: "Synthesis failed.", badge = "ERROR")
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                _uiState.update { it.copy(agentRunning = false) }
+                appendAgentMessage("safety", "Multi-tab agent error: ${t.message ?: "unknown"}", badge = "ERROR")
+            } finally {
+                closeAllBgAgentSessions()
+            }
+        }
+    }
+
+    private fun updateBgTabProgress(index: Int, transform: (BgAgentTabProgress) -> BgAgentTabProgress) {
+        _uiState.update { s ->
+            s.copy(
+                bgAgentTabs = s.bgAgentTabs.map { item ->
+                    if (item.index == index) transform(item) else item
+                }
+            )
+        }
+    }
+
+    private suspend fun extractInBackgroundGeckoTab(
+        index: Int,
+        source: ResearchSource,
+        settings: BrowserSettings,
+        isIncognito: Boolean
+    ): ResearchSource? {
+        if (!AgentResearchLogic.isSafePublicHttpUrl(source.url)) {
+            updateBgTabProgress(index) { it.copy(status = BgAgentTabProgress.Status.FAILED) }
+            return null
+        }
+        val pageDone = CompletableDeferred<Boolean>()
+        var loadedTitle = source.title
+        var session: GeckoSession? = null
+        return try {
+            updateBgTabProgress(index) { it.copy(status = BgAgentTabProgress.Status.LOADING) }
+            session = withContext(Dispatchers.Main.immediate) {
+                GeckoEngine.createSession(
+                    context = getApplication(),
+                    settings = settings,
+                    isIncognito = isIncognito,
+                    isDesktopSite = false
+                ).also { created ->
+                    activeBgSessions.add(created)
+                    created.progressDelegate = object : GeckoSession.ProgressDelegate {
+                        override fun onPageStop(s: GeckoSession, success: Boolean) {
+                            if (!pageDone.isCompleted) pageDone.complete(success)
+                        }
+                    }
+                    created.contentDelegate = object : GeckoSession.ContentDelegate {
+                        override fun onTitleChange(s: GeckoSession, title: String?) {
+                            if (!title.isNullOrBlank()) {
+                                loadedTitle = title.trim().take(90)
+                            }
+                        }
+                    }
+                    created.loadUri(source.url)
+                }
+            }
+
+            withTimeoutOrNull(12_000L) { pageDone.await() }
+            updateBgTabProgress(index) {
+                it.copy(title = loadedTitle, status = BgAgentTabProgress.Status.EXTRACTING)
+            }
+
+            // Dismiss any cookie overlay, then extract compact Readability text
+            val currentSession = session
+            var readable: ReadablePageContent? = null
+            if (currentSession != null) {
+                for (attempt in 0 until 4) {
+                    if (attempt == 0) AgentGeckoBridge.dismissOverlays(currentSession)
+                    val candidate = AgentGeckoBridge.readPageClean(currentSession)
+                    if (candidate != null && candidate.text.length >= 40) {
+                        readable = candidate
+                        break
+                    }
+                    delay(350L)
+                }
+                if (readable == null || readable!!.text.length < 40) {
+                    val snap = AgentGeckoBridge.takeSnapshot(currentSession)
+                    if (snap != null && snap.textExcerpt.isNotBlank()) {
+                        readable = ReadablePageContent(
+                            url = snap.url.ifBlank { source.url },
+                            title = snap.title.ifBlank { loadedTitle },
+                            text = snap.textExcerpt,
+                            chars = snap.textExcerpt.length
+                        )
+                    }
+                }
+            }
+
+            val cleanText = readable?.text?.take(AgentResearchLogic.MAX_SOURCE_CHARS).orEmpty()
+            if (cleanText.length < 40) {
+                updateBgTabProgress(index) { it.copy(status = BgAgentTabProgress.Status.FAILED) }
+                null
+            } else {
+                val finalTitle = readable?.title?.ifBlank { loadedTitle } ?: loadedTitle
+                updateBgTabProgress(index) {
+                    it.copy(title = finalTitle, status = BgAgentTabProgress.Status.DONE, chars = cleanText.length)
+                }
+                ResearchSource(
+                    title = finalTitle,
+                    url = source.url,
+                    snippet = cleanText,
+                    via = "gecko_bg"
+                )
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            updateBgTabProgress(index) { it.copy(status = BgAgentTabProgress.Status.FAILED) }
+            null
+        } finally {
+            session?.let { bg ->
+                activeBgSessions.remove(bg)
+                withContext(Dispatchers.Main.immediate) {
+                    GeckoEngine.detachSession(bg)
+                }
+            }
+        }
     }
 
     fun resumeAgentAfterCaptcha() {
@@ -1322,6 +1655,16 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
                     val tab = _uiState.value.activeTab
                     val session = getActiveSession()
+
+                    // Auto-dismiss common cookie/consent banners once before step 1
+                    if (step == 1 && activeAgentHistory.isEmpty() && session != null && !InternalUrls.isInternal(tab.url)) {
+                        val dismissedLabel = AgentGeckoBridge.dismissOverlays(session)
+                        if (dismissedLabel != null) {
+                            appendAgentMessage("system", "Dismissed cookie banner ($dismissedLabel).", badge = "OVERLAY")
+                            delay(250L)
+                        }
+                    }
+
                     val snapshot = if (session != null && !InternalUrls.isInternal(tab.url)) {
                         AgentGeckoBridge.takeSnapshot(session)
                     } else {
@@ -1339,35 +1682,60 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         return@launch
                     }
 
-                    // Hybrid vision fallback: only capture scaled Set-of-Marks screenshot when needed
-                    var visionBase64: String? = null
-                    if (requestVisionNextStep && session != null && !InternalUrls.isInternal(tab.url)) {
-                        requestVisionNextStep = false
-                        AgentGeckoBridge.setOverlayMarks(session, true)
-                        delay(80L)
-                        visionBase64 = GeckoEngine.captureViewportJpegBase64(session, scale = 0.5f, jpegQuality = 60)
-                        AgentGeckoBridge.setOverlayMarks(session, false)
-                        if (visionBase64 != null) {
-                            appendAgentMessage("system", "Attached scaled Set-of-Marks screenshot for visual recovery.", badge = "VISION")
+                    // Stagehand-style 0-token local action cache hit on step 1 for verified safe clicks
+                    var decision: AgentStepAction? = null
+                    var usedCache = false
+                    if (step == 1 && activeAgentHistory.isEmpty() && session != null && !InternalUrls.isInternal(tab.url)) {
+                        val cachedEntry = AgentActionCacheLogic.lookup(
+                            entries = AgentActionCacheStore.getCached(),
+                            url = snapshot.url.ifBlank { tab.url },
+                            goal = activeAgentGoal
+                        )
+                        val cachedTarget = cachedEntry?.let { AgentActionCacheLogic.resolveCachedElement(it, snapshot) }
+                        if (cachedEntry != null && cachedTarget != null) {
+                            usedCache = true
+                            decision = AgentStepAction(
+                                action = "click",
+                                targetId = cachedTarget.id,
+                                expectedLabel = cachedTarget.label,
+                                thought = "Reused verified shortcut \"${cachedTarget.label}\" (0 tokens).",
+                                providerUsed = "CACHE",
+                                modelUsed = "local"
+                            )
                         }
                     }
 
-                    val roleMode = if (step == 1 || activeAgentPlan.isEmpty()) "planner" else "navigator"
-                    val decision = AgentBackendClient.requestNextAction(
-                        goal = activeAgentGoal,
-                        stepNumber = step,
-                        snapshot = snapshot,
-                        historySummaries = activeAgentHistory,
-                        plan = activeAgentPlan,
-                        extractedPageText = activeExtractedText,
-                        viewportImageJpegBase64 = visionBase64,
-                        roleMode = roleMode,
-                        keyConfig = _uiState.value.aiKeyConfig
-                    ).getOrElse { err ->
-                        persistAgentCheckpoint(AgentTaskCheckpoint.Status.PAUSED, step = step)
-                        _uiState.update { it.copy(agentRunning = false) }
-                        appendAgentMessage("system", err.message ?: "Agent backend error.", badge = "AI ROUTER")
-                        return@launch
+                    if (decision == null) {
+                        // Hybrid vision fallback: only capture scaled Set-of-Marks screenshot when needed
+                        var visionBase64: String? = null
+                        if (requestVisionNextStep && session != null && !InternalUrls.isInternal(tab.url)) {
+                            requestVisionNextStep = false
+                            AgentGeckoBridge.setOverlayMarks(session, true)
+                            delay(80L)
+                            visionBase64 = GeckoEngine.captureViewportJpegBase64(session, scale = 0.5f, jpegQuality = 60)
+                            AgentGeckoBridge.setOverlayMarks(session, false)
+                            if (visionBase64 != null) {
+                                appendAgentMessage("system", "Attached scaled Set-of-Marks screenshot for visual recovery.", badge = "VISION")
+                            }
+                        }
+
+                        val roleMode = if (step == 1 || activeAgentPlan.isEmpty()) "planner" else "navigator"
+                        decision = AgentBackendClient.requestNextAction(
+                            goal = activeAgentGoal,
+                            stepNumber = step,
+                            snapshot = snapshot,
+                            historySummaries = activeAgentHistory,
+                            plan = activeAgentPlan,
+                            extractedPageText = activeExtractedText,
+                            viewportImageJpegBase64 = visionBase64,
+                            roleMode = roleMode,
+                            keyConfig = _uiState.value.aiKeyConfig
+                        ).getOrElse { err ->
+                            persistAgentCheckpoint(AgentTaskCheckpoint.Status.PAUSED, step = step)
+                            _uiState.update { it.copy(agentRunning = false) }
+                            appendAgentMessage("system", err.message ?: "Agent backend error.", badge = "AI ROUTER")
+                            return@launch
+                        }
                     }
                     // Consume one-shot extracted article text after sending once
                     activeExtractedText = ""
@@ -1398,6 +1766,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
                     when (decision.action) {
                         "done" -> {
+                            val hadVerifiedStep = activeAgentHistory.any { it.contains("-> OK") || it.contains("OK (") }
                             activeAgentPlan = activeAgentPlan.map { it.copy(status = AgentPlanStep.Status.DONE) }
                             viewModelScope.launch { store.clearAgentCheckpoint() }
                             _uiState.update {
@@ -1405,6 +1774,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                                     agentRunning = false,
                                     agentPlanSteps = activeAgentPlan,
                                     agentResumableCheckpoint = null
+                                )
+                            }
+                            if (decision.thought.isBlank()) {
+                                appendAgentMessage(
+                                    "system",
+                                    if (hadVerifiedStep) "Task completed and verified." else "Task finished.",
+                                    badge = if (hadVerifiedStep) "VERIFIED DONE" else "DONE"
                                 )
                             }
                             return@launch
@@ -1422,6 +1798,39 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                                 }
                                 is AgentActionResult.Executed -> {
                                     val verification = result.verification
+                                    val ctx = getApplication<Application>().applicationContext
+                                    // Self-healing action cache update/eviction for step 1 safe clicks
+                                    if (step == 1 && decision.action == "click") {
+                                        val pageUrl = snapshot.url.ifBlank { tab.url }
+                                        if (verification.changed) {
+                                            val targetEl = snapshot.elements.firstOrNull { it.id == decision.targetId }
+                                            if (targetEl != null && !targetEl.sensitive && !targetEl.requiresApproval) {
+                                                val host = AgentActionCacheLogic.normalizeHost(pageUrl)
+                                                val goalKey = AgentActionCacheLogic.normalizeGoal(activeAgentGoal)
+                                                val updated = AgentActionCacheLogic.put(
+                                                    AgentActionCacheStore.getCached(),
+                                                    CachedAgentAction(
+                                                        host = host,
+                                                        goalKey = goalKey,
+                                                        action = "click",
+                                                        expectedLabel = targetEl.label,
+                                                        tag = targetEl.tag
+                                                    )
+                                                )
+                                                AgentActionCacheStore.save(ctx, updated)
+                                                _uiState.update { it.copy(actionCacheCount = updated.size) }
+                                            }
+                                        } else if (usedCache) {
+                                            val evicted = AgentActionCacheLogic.evict(
+                                                AgentActionCacheStore.getCached(),
+                                                pageUrl,
+                                                activeAgentGoal
+                                            )
+                                            AgentActionCacheStore.save(ctx, evicted)
+                                            _uiState.update { it.copy(actionCacheCount = evicted.size) }
+                                            appendAgentMessage("system", "Cached selector stale — switching to live AI.", badge = "SELF-HEAL")
+                                        }
+                                    }
                                     if (result.needsVisionRetry || !verification.changed) {
                                         requestVisionNextStep = true
                                     }
@@ -1674,6 +2083,23 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
             }
+            "click_xy" -> {
+                if (session == null || decision.x !in 0f..1f || decision.y !in 0f..1f) {
+                    AgentActionResult.Executed(
+                        AgentSafetyGuard.ActionVerification(changed = false, summary = "Invalid visual click coordinates.")
+                    )
+                } else {
+                    when (val status = AgentGeckoBridge.clickAtPoint(session, decision.x, decision.y)) {
+                        is DomActionStatus.Success -> {
+                            val afterFp = AgentGeckoBridge.waitForDomStable(session, maxWaitMs = 4000L, quietMs = 480L)
+                            AgentActionResult.Executed(
+                                AgentSafetyGuard.verifyActionOutcome("click", beforeFp, afterFp)
+                            )
+                        }
+                        else -> handleDomGuardFailure(action = "click_xy", targetId = -1, status = status)
+                    }
+                }
+            }
             "click" -> {
                 if (session == null) {
                     AgentActionResult.PausedOrBlocked
@@ -1863,6 +2289,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         agentJob?.cancel()
+        activeBgSessions.forEach { GeckoEngine.detachSession(it) }
+        activeBgSessions.clear()
         sessions.values.forEach { GeckoEngine.detachSession(it) }
         sessions.clear()
         super.onCleared()

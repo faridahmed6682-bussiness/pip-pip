@@ -38,11 +38,13 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DocumentScanner
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Tab
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AssistChip
@@ -50,6 +52,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -74,9 +78,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.agent.AgentExecutionMode
 import com.example.agent.AgentPlanStep
+import com.example.agent.AgentResearchLogic
 import com.example.agent.AgentSafetyGuard
 import com.example.agent.AgentTaskCheckpoint
+import com.example.agent.BgAgentTabProgress
+import com.example.agent.ResearchSource
 import com.example.ui.theme.SafeGreen
 import com.example.ui.theme.ShieldRed
 import com.example.ui.theme.WarningAmber
@@ -112,6 +120,11 @@ fun AgentPanelOverlay(
     pendingApproval: PendingAgentApproval?,
     planSteps: List<AgentPlanStep> = emptyList(),
     resumableCheckpoint: AgentTaskCheckpoint? = null,
+    selectedMode: AgentExecutionMode = AgentExecutionMode.AUTO,
+    bgAgentTabs: List<BgAgentTabProgress> = emptyList(),
+    researchSources: List<ResearchSource> = emptyList(),
+    onSelectMode: (AgentExecutionMode) -> Unit = {},
+    onOpenSourceUrl: (String) -> Unit = {},
     onRunGoal: (String) -> Unit,
     onStop: () -> Unit,
     onResumeAfterCaptcha: () -> Unit,
@@ -421,6 +434,90 @@ fun AgentPanelOverlay(
                 }
             }
 
+            // Mode selector strip: Auto | Chat Research (0 tabs) | Multi-Tab (<=3) | Navigate
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 2.dp)
+                    .testTag("agent_mode_strip"),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                AgentExecutionMode.entries.forEach { mode ->
+                    val label = when (mode) {
+                        AgentExecutionMode.AUTO -> "Auto"
+                        AgentExecutionMode.CHAT_RESEARCH -> "Chat Research (0 tabs)"
+                        AgentExecutionMode.MULTI_TAB -> "Multi-Tab (≤${AgentResearchLogic.MAX_BG_AGENT_TABS})"
+                        AgentExecutionMode.NAVIGATE -> "Navigate"
+                    }
+                    FilterChip(
+                        selected = selectedMode == mode,
+                        onClick = { onSelectMode(mode) },
+                        enabled = !isRunning,
+                        label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+                        modifier = Modifier.testTag("agent_mode_${mode.name.lowercase()}")
+                    )
+                }
+            }
+
+            // Live parallel background tabs progress strip (RAM capped at <=3)
+            if (bgAgentTabs.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                        .testTag("agent_bg_tabs_strip"),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    bgAgentTabs.forEach { tab ->
+                        val isBusy = tab.status == BgAgentTabProgress.Status.LOADING ||
+                            tab.status == BgAgentTabProgress.Status.EXTRACTING
+                        val tint = when (tab.status) {
+                            BgAgentTabProgress.Status.DONE -> SafeGreen
+                            BgAgentTabProgress.Status.FAILED -> ShieldRed
+                            else -> MaterialTheme.colorScheme.primary
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            border = BorderStroke(0.5.dp, tint.copy(alpha = 0.5f))
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                if (isBusy) {
+                                    CircularProgressIndicator(
+                                        strokeWidth = 1.5.dp,
+                                        color = tint,
+                                        modifier = Modifier.size(12.dp)
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = if (tab.status == BgAgentTabProgress.Status.DONE) Icons.Default.CheckCircle else Icons.Default.Tab,
+                                        contentDescription = null,
+                                        tint = tint,
+                                        modifier = Modifier.size(12.dp)
+                                    )
+                                }
+                                Text(
+                                    text = "${tab.title.take(18)} • ${tab.status.name.lowercase()}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = tint,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             // Quick safe browser tools strip (local DOM snapshot + scroll + voice language toggle)
             Row(
                 modifier = Modifier
@@ -532,6 +629,41 @@ fun AgentPanelOverlay(
                                 }
                             }
                         }
+                    }
+                }
+            }
+
+            // Clickable cited source links from Chat Research / Multi-Tab synthesis
+            if (researchSources.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 12.dp, vertical = 4.dp)
+                        .testTag("agent_sources_strip"),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    researchSources.forEachIndexed { idx, src ->
+                        AssistChip(
+                            onClick = { onOpenSourceUrl(src.url) },
+                            label = {
+                                Text(
+                                    text = "[${idx + 1}] ${AgentResearchLogic.hostLabel(src.url)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.Language,
+                                    contentDescription = "Open source ${src.title}",
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            },
+                            modifier = Modifier.testTag("agent_source_chip_$idx")
+                        )
                     }
                 }
             }

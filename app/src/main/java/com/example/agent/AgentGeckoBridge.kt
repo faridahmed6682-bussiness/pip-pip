@@ -168,6 +168,34 @@ object AgentGeckoBridge {
         return res.optInt("length", -1)
     }
 
+    suspend fun dismissOverlays(session: GeckoSession): String? {
+        val res = GeckoEngine.sendBridgeCommand(
+            session = session,
+            cmd = "dismiss_overlays",
+            timeoutMs = 2000L
+        ) ?: return null
+        return if (res.optBoolean("dismissed", false)) {
+            res.optString("label").ifBlank { "cookie banner" }
+        } else {
+            null
+        }
+    }
+
+    suspend fun clickAtPoint(
+        session: GeckoSession,
+        normalizedX: Float,
+        normalizedY: Float
+    ): DomActionStatus {
+        val res = GeckoEngine.sendBridgeCommand(
+            session = session,
+            cmd = "click_xy",
+            args = JSONObject()
+                .put("x", normalizedX.coerceIn(0f, 1f).toDouble())
+                .put("y", normalizedY.coerceIn(0f, 1f).toDouble())
+        ) ?: return DomActionStatus.NotFound
+        return parseStatus(res, requestedOption = "")
+    }
+
     suspend fun clickElementGuarded(
         session: GeckoSession,
         snapshotId: Long,

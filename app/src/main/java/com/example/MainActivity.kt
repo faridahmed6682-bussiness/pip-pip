@@ -288,7 +288,9 @@ private fun MunsiBrowserApp(
                     onCloseTab = viewModel::closeTab,
                     onCloseAll = viewModel::closeAllTabs,
                     onNewTab = { incognito -> viewModel.openNewTab(isIncognito = incognito) },
-                    onDismiss = { viewModel.setShowTabSwitcher(false) }
+                    onDismiss = { viewModel.setShowTabSwitcher(false) },
+                    recentlyClosedTabs = state.recentlyClosedTabs,
+                    onReopenClosedTab = viewModel::reopenClosedTab
                 )
             } else {
                 val toolbarContent: @Composable () -> Unit = {
@@ -558,6 +560,14 @@ private fun MunsiBrowserApp(
                     pendingApproval = state.agentPendingApproval,
                     planSteps = state.agentPlanSteps,
                     resumableCheckpoint = state.agentResumableCheckpoint,
+                    selectedMode = state.agentMode,
+                    bgAgentTabs = state.bgAgentTabs,
+                    researchSources = state.agentSources,
+                    onSelectMode = viewModel::setAgentMode,
+                    onOpenSourceUrl = { url ->
+                        viewModel.setShowAgentPanel(false)
+                        viewModel.openNewTab(url = url, isIncognito = activeTab.isIncognito)
+                    },
                     onRunGoal = viewModel::runAgentGoal,
                     onStop = viewModel::stopAgent,
                     onResumeAfterCaptcha = viewModel::resumeAgentAfterCaptcha,
