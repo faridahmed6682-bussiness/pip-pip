@@ -50,10 +50,13 @@ object AgentBackendClient {
         If you see a CAPTCHA, return {"action":"handoff","thought":"CAPTCHA requires user verification."}.
 
         Input snapshot uses compact ref lines:
-          [id] tag "label" flags (vp=inViewport, dis=disabled, req=required, sens=sensitive, appr=needsApproval, chk/unchk, exp/col, val=filled, opts=[...])
+          [id] tag "label" ctx="parentSection" flags (vp=inViewport, dis=disabled, req=required, sens=sensitive, appr=needsApproval, chk/unchk, exp/col, val=filled, opts=[...])
+          When present, form_errors and toasts lines show live validation errors or page toast notifications.
 
         Available actions:
           - click / type / select: ALWAYS include "expectedLabel" matching the element label from the snapshot.
+          - select works for BOTH native <select> AND custom comboboxes (role="combobox" / aria-haspopup="listbox").
+          - type on date inputs automatically normalizes YYYY-MM-DD, DD/MM/YYYY, or "14 May 2026".
           - click_xy: normalized viewport tap ("x": 0.0-1.0, "y": 0.0-1.0) ONLY when a canvas/map/custom control has no [id] and a screenshot is attached.
           - press_key: "key" one of "Enter"|"Escape"|"Tab"|"Backspace"|"ArrowDown"|"ArrowUp".
           - scroll: "direction" one of "down"|"up"|"top"|"bottom".
@@ -67,7 +70,8 @@ object AgentBackendClient {
           - NEVER call "handoff" just because a navbar has a "Sign in"/"Log in" link or because you guess a site requires login!
           - If a prompt textarea, textbox, or search input is visible on the page (like Lovable, Bolt, AI Studio, ChatGPT), TYPE the prompt and submit/click Generate FIRST.
           - If a login screen IS actually blocking the page and has a "Continue with Google" / "Sign in with Google" button, click that button FIRST so the user's Google chooser opens.
-          - ONLY call "handoff" (with a clear message in the user's language) when an ACTUAL password, OTP, NID, payment card input, Google account picker, or visible CAPTCHA puzzle is currently blocking you on screen.
+          - ONLY call "handoff" (with a clear message in the user's language) when an ACTUAL password, OTP, payment card input, Google account picker, or visible CAPTCHA puzzle (or an unconfigured NID/ID field) is currently blocking you on screen.
+          - If "user_autofill_profile" lists domain-scoped {{VAULT:...}} tokens (like {{VAULT:nid}}), pass that EXACT {{VAULT:...}} placeholder string in "text" — you will never see the real value; the browser injects it locally on-device.
           - If the page has an <input type="file"> (CV/photo upload) and the goal needs uploading a file, click that file input once so Android's native picker opens.
           - If "user_autofill_profile" is attached and matching non-sensitive form fields exist (name/email/phone/address/education/skills), fill them efficiently using a single "batch".
           - NEVER refuse by saying you cannot open websites — you directly control the user's live browser tab.
@@ -98,13 +102,16 @@ object AgentBackendClient {
     ): Result<AgentStepAction> = withContext(Dispatchers.IO) {
         val useVision = !viewportImageJpegBase64.isNullOrBlank()
         val task = AgentModelRouter.classifyTask(roleMode = roleMode, hasVision = useVision)
-        val compactDom = snapshot.toCompactRefText(maxTextChars = if (extractedPageText.isNotBlank()) 300 else 950)
-        val wrappedDom = AgentSafetyGuard.wrapUntrustedPageData(compactDom)
+        val rawCompactDom = snapshot.toCompactRefText(maxTextChars = if (extractedPageText.isNotBlank()) 300 else 950)
+        val safeCompactDom = AgentAutofillLogic.redactVaultSecrets(rawCompactDom, autofillProfile)
+        val wrappedDom = AgentSafetyGuard.wrapUntrustedPageData(safeCompactDom)
         val autofillHint = if (AgentAutofillLogic.shouldAttachToSnapshot(autofillProfile, snapshot)) {
-            AgentAutofillLogic.toCompactPromptHint(autofillProfile)
+            AgentAutofillLogic.toCompactPromptHint(autofillProfile, pageUrl = snapshot.url)
         } else {
             ""
         }
+        val safeHistory = historySummaries.map { AgentAutofillLogic.redactVaultSecrets(it, autofillProfile) }
+        val safeExtracted = AgentAutofillLogic.redactVaultSecrets(extractedPageText, autofillProfile)
         val planArr = JSONArray().apply {
             plan.forEach { p ->
                 put(JSONObject().apply {
@@ -124,13 +131,13 @@ object AgentBackendClient {
             put("page_url", snapshot.url)
             put("page_title", snapshot.title)
             put("plan", planArr)
-            put("history", JSONArray(AgentActionCacheLogic.compressHistory(historySummaries, maxRecent = 8)))
+            put("history", JSONArray(AgentActionCacheLogic.compressHistory(safeHistory, maxRecent = 8)))
             put("untrusted_dom", wrappedDom)
             if (autofillHint.isNotBlank()) {
                 put("user_autofill_profile", autofillHint)
             }
-            if (extractedPageText.isNotBlank()) {
-                put("untrusted_extracted_text", AgentSafetyGuard.wrapUntrustedPageData(extractedPageText, nonce = "pip_extract"))
+            if (safeExtracted.isNotBlank()) {
+                put("untrusted_extracted_text", AgentSafetyGuard.wrapUntrustedPageData(safeExtracted, nonce = "pip_extract"))
             }
             if (useVision) {
                 put("vision_note", "Attached screenshot has orange Set-of-Marks element IDs matching [id] refs.")
@@ -202,9 +209,9 @@ object AgentBackendClient {
                 task = task,
                 snapshot = snapshot,
                 planArr = planArr,
-                historySummaries = historySummaries,
+                historySummaries = safeHistory,
                 wrappedDom = wrappedDom,
-                extractedPageText = extractedPageText,
+                extractedPageText = safeExtracted,
                 viewportImageJpegBase64 = viewportImageJpegBase64
             )
             if (proxyResult.isSuccess) return@withContext proxyResult
@@ -492,7 +499,8 @@ object AgentBackendClient {
                             expectedLabel = b.optString("expectedLabel", b.optString("expected_label", "")),
                             text = b.optString("text", ""),
                             key = b.optString("key", ""),
-                            direction = b.optString("direction", "down")
+                            direction = b.optString("direction", "down"),
+                            parentContext = b.optString("parentContext", b.optString("parent_context", ""))
                         )
                     )
                 }

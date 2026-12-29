@@ -108,6 +108,85 @@ object AgentActionCacheLogic {
         }
     }
 
+    data class SelfHealMatch(
+        val element: DomElementSnapshot,
+        val score: Int,
+        val reason: String
+    )
+
+    /**
+     * Self-healing local re-matcher for stale refs after SPA re-renders.
+     * Matches on normalized label + tag/role/type + parentContext while strictly
+     * refusing sensitive, disabled, or approval-gated elements.
+     */
+    fun findSelfHealElement(
+        snapshot: PageDomSnapshot,
+        expectedLabel: String,
+        expectedTag: String = "",
+        expectedRole: String = "",
+        expectedType: String = "",
+        expectedParentContext: String = ""
+    ): SelfHealMatch? {
+        val expNorm = normalizeGoal(expectedLabel)
+        if (expNorm.isEmpty() || expNorm == "redacted sensitive field") return null
+        val expCtxNorm = normalizeGoal(expectedParentContext)
+        val expTokens = expNorm.split(' ').filter { it.length >= 2 }.toSet()
+
+        val scored = snapshot.elements.mapNotNull { el ->
+            if (el.sensitive || el.disabled || el.requiresApproval) return@mapNotNull null
+            val candNorm = normalizeGoal(el.label)
+            if (candNorm.isEmpty()) return@mapNotNull null
+
+            var score = when {
+                candNorm == expNorm -> 60
+                candNorm.contains(expNorm) || expNorm.contains(candNorm) -> 36
+                else -> {
+                    val candTokens = candNorm.split(' ').filter { it.length >= 2 }.toSet()
+                    if (expTokens.isEmpty() || candTokens.isEmpty()) return@mapNotNull null
+                    val overlap = expTokens.intersect(candTokens).size
+                    val ratio = overlap.toFloat() / expTokens.size.coerceAtMost(candTokens.size)
+                    if (ratio >= 0.6f) 26 else return@mapNotNull null
+                }
+            }
+
+            if (expectedTag.isNotBlank() && el.tag.equals(expectedTag, ignoreCase = true)) {
+                score += 15
+            }
+            if (expectedRole.isNotBlank() && el.role.equals(expectedRole, ignoreCase = true)) {
+                score += 10
+            }
+            if (expectedType.isNotBlank() && el.type.equals(expectedType, ignoreCase = true)) {
+                score += 10
+            }
+
+            val candCtxNorm = normalizeGoal(el.parentContext)
+            if (expCtxNorm.isNotEmpty() && candCtxNorm.isNotEmpty()) {
+                score += when {
+                    candCtxNorm == expCtxNorm -> 28
+                    candCtxNorm.contains(expCtxNorm) || expCtxNorm.contains(candCtxNorm) -> 18
+                    else -> -18
+                }
+            }
+            if (el.inViewport) score += 4
+
+            SelfHealMatch(
+                element = el,
+                score = score,
+                reason = if (expCtxNorm.isNotEmpty() && candCtxNorm == expCtxNorm) {
+                    "matched label + parent context"
+                } else {
+                    "matched label + element type"
+                }
+            )
+        }.sortedByDescending { it.score }
+
+        val best = scored.firstOrNull() ?: return null
+        if (best.score < 55) return null
+        val second = scored.getOrNull(1)
+        if (second != null && (best.score - second.score) < 12) return null
+        return best
+    }
+
     /**
      * Two-tier history compression for long 15-25 step agent runs:
      * keeps the most recent [maxRecent] detailed steps verbatim and folds older

@@ -113,6 +113,159 @@
     return String(raw).replace(/\s+/g, " ").trim().slice(0, 120);
   }
 
+  function getParentContext(el) {
+    if (!el) return "";
+    const ownerDoc = el.ownerDocument || document;
+    let node = el.parentElement;
+    let hops = 0;
+    while (node && hops < 6 && node !== ownerDoc.body && node !== ownerDoc.documentElement) {
+      const tag = (node.tagName || "").toUpperCase();
+      const role = (node.getAttribute("role") || "").toLowerCase();
+
+      if (tag === "FIELDSET") {
+        const legend = node.querySelector(":scope > legend");
+        const txt = legend ? (legend.innerText || legend.textContent || "").trim() : "";
+        if (txt) return txt.replace(/\s+/g, " ").slice(0, 40);
+      }
+      if (role === "dialog" || role === "alertdialog" || role === "group" || role === "region") {
+        const aria = node.getAttribute("aria-label") || "";
+        if (aria.trim()) return aria.replace(/\s+/g, " ").trim().slice(0, 40);
+        const lby = node.getAttribute("aria-labelledby");
+        if (lby) {
+          const ref = ownerDoc.getElementById(lby.split(/\s+/)[0]);
+          const txt = ref ? (ref.innerText || ref.textContent || "").trim() : "";
+          if (txt) return txt.replace(/\s+/g, " ").slice(0, 40);
+        }
+      }
+      if (tag === "TR") {
+        const cell = node.querySelector("th, td");
+        const txt = cell ? (cell.innerText || cell.textContent || "").replace(/\s+/g, " ").trim() : "";
+        if (txt && txt.length >= 2 && txt.length <= 45) return txt.slice(0, 40);
+      }
+      if (
+        tag === "SECTION" ||
+        tag === "ARTICLE" ||
+        tag === "DETAILS" ||
+        (node.className && typeof node.className === "string" && /(card|panel|section|group|modal|step)/i.test(node.className))
+      ) {
+        const heading = node.querySelector(":scope > h1, :scope > h2, :scope > h3, :scope > h4, :scope > legend, :scope > summary, :scope > .card-title, :scope > .card-header");
+        const txt = heading ? (heading.innerText || heading.textContent || "").replace(/\s+/g, " ").trim() : "";
+        if (txt && txt.length >= 2) return txt.slice(0, 40);
+      }
+      node = node.parentElement;
+      hops++;
+    }
+    return "";
+  }
+
+  // Ring buffer for transient toasts / live-region alerts so auto-dismissing notifications are never lost
+  const capturedToasts = [];
+  function pushToast(raw) {
+    const clean = String(raw || "").replace(/\s+/g, " ").trim().slice(0, 120);
+    if (!clean || clean.length < 3) return;
+    if (capturedToasts.length > 0 && capturedToasts[capturedToasts.length - 1].text === clean) return;
+    capturedToasts.push({ text: clean, ts: Date.now() });
+    while (capturedToasts.length > 8) capturedToasts.shift();
+  }
+
+  function installToastObserver() {
+    if (window.__pipPipToastObserverInstalled) return;
+    window.__pipPipToastObserverInstalled = true;
+    const TOAST_SEL =
+      '[role="alert"], [role="status"], [aria-live="assertive"], [aria-live="polite"], .Toastify__toast, .toast, .snackbar, .swal2-html-container, .swal2-title, .ant-message-notice-content, .MuiSnackbarContent-message';
+    try {
+      const obs = new MutationObserver((mutations) => {
+        for (const m of mutations) {
+          for (const node of m.addedNodes || []) {
+            if (!node || node.nodeType !== 1) continue;
+            try {
+              if (node.matches && node.matches(TOAST_SEL) && isVisible(node)) {
+                pushToast(node.innerText || node.textContent || "");
+              }
+              if (node.querySelectorAll) {
+                const nested = node.querySelectorAll(TOAST_SEL);
+                for (let i = 0; i < Math.min(nested.length, 4); i++) {
+                  if (isVisible(nested[i])) pushToast(nested[i].innerText || nested[i].textContent || "");
+                }
+              }
+            } catch (_) {}
+          }
+          if (m.type === "characterData" && m.target && m.target.parentElement) {
+            const host = m.target.parentElement.closest ? m.target.parentElement.closest(TOAST_SEL) : null;
+            if (host && isVisible(host)) {
+              pushToast(host.innerText || host.textContent || "");
+            }
+          }
+        }
+      });
+      const target = document.documentElement || document.body;
+      if (target) obs.observe(target, { childList: true, subtree: true, characterData: true });
+    } catch (_) {}
+  }
+  installToastObserver();
+
+  function captureFormErrorsAndToasts(consumeRecentToasts) {
+    const errors = [];
+    const seenErr = new Set();
+    const addErr = (txt) => {
+      const clean = String(txt || "").replace(/\s+/g, " ").trim().slice(0, 120);
+      if (!clean || clean.length < 2 || seenErr.has(clean)) return;
+      seenErr.add(clean);
+      errors.push(clean);
+    };
+
+    const ERROR_SEL =
+      '.invalid-feedback, .error-message, .field-error, .form-error, .help-block.error, .ant-form-item-explain-error, .MuiFormHelperText-root.Mui-error, .alert-danger, [role="alert"], [aria-invalid="true"]';
+    try {
+      const nodes = document.querySelectorAll(ERROR_SEL);
+      for (let i = 0; i < Math.min(nodes.length, 30); i++) {
+        const node = nodes[i];
+        if (!isVisible(node)) continue;
+        if (node.getAttribute("aria-invalid") === "true") {
+          const lbl = isSensitive(node) ? "Sensitive field" : (getAccessibleLabel(node) || node.name || "Field");
+          let msg = node.validationMessage || "";
+          const errId = node.getAttribute("aria-errormessage") || node.getAttribute("aria-describedby") || "";
+          if (!msg && errId) {
+            const desc = document.getElementById(errId.split(/\s+/)[0]);
+            if (desc) msg = desc.innerText || desc.textContent || "";
+          }
+          addErr(msg ? `${lbl}: ${msg}` : `${lbl} is invalid`);
+        } else {
+          addErr(node.innerText || node.textContent || "");
+        }
+        if (errors.length >= 6) break;
+      }
+
+      if (errors.length < 6) {
+        const invalids = document.querySelectorAll("input:invalid, select:invalid, textarea:invalid");
+        for (let i = 0; i < Math.min(invalids.length, 10); i++) {
+          const inp = invalids[i];
+          if (!isVisible(inp) || !inp.validationMessage) continue;
+          const lbl = isSensitive(inp) ? "Sensitive field" : (getAccessibleLabel(inp) || "Field");
+          addErr(`${lbl}: ${inp.validationMessage}`);
+          if (errors.length >= 6) break;
+        }
+      }
+    } catch (_) {}
+
+    const now = Date.now();
+    const recentToasts = [];
+    const seenToast = new Set();
+    for (let i = capturedToasts.length - 1; i >= 0; i--) {
+      const t = capturedToasts[i];
+      if (now - t.ts > 12000) continue;
+      if (!seenToast.has(t.text) && !seenErr.has(t.text)) {
+        seenToast.add(t.text);
+        recentToasts.unshift(t.text);
+        if (recentToasts.length >= 4) break;
+      }
+    }
+    if (consumeRecentToasts) {
+      capturedToasts.length = 0;
+    }
+    return { formErrors: errors, toasts: recentToasts };
+  }
+
   function normalizeLabel(raw) {
     return String(raw || "")
       .toLowerCase()
@@ -255,7 +408,46 @@
     return "OK";
   }
 
-  function setNativeValue(el, value) {
+  function normalizeDateValue(el, rawVal) {
+    const type = ((el && el.getAttribute && el.getAttribute("type")) || "").toLowerCase();
+    const s = String(rawVal || "").trim();
+    if (!s) return s;
+    if (type === "date" || type === "datetime-local" || type === "month") {
+      let iso = null;
+      let m = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(.*)$/);
+      if (m) {
+        const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+        if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+          iso = `${String(y).padStart(4, "0")}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+        }
+      } else {
+        m = s.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+        if (m) {
+          const a = Number(m[1]), b = Number(m[2]), y = Number(m[3]);
+          const day = b > 12 && a <= 12 ? b : a;
+          const month = b > 12 && a <= 12 ? a : b;
+          if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+            iso = `${String(y).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+          }
+        } else {
+          const months = { jan:1,january:1,feb:2,february:2,mar:3,march:3,apr:4,april:4,may:5,jun:6,june:6,jul:7,july:7,aug:8,august:8,sep:9,sept:9,september:9,oct:10,october:10,nov:11,november:11,dec:12,december:12 };
+          m = s.match(/^(\d{1,2})\s+([a-zA-Z]+),?\s+(\d{4})$/);
+          if (m && months[m[2].toLowerCase()]) {
+            iso = `${String(m[3]).padStart(4, "0")}-${String(months[m[2].toLowerCase()]).padStart(2, "0")}-${String(Number(m[1])).padStart(2, "0")}`;
+          }
+        }
+      }
+      if (iso) {
+        if (type === "month") return iso.slice(0, 7);
+        if (type === "datetime-local" && !s.includes("T")) return iso + "T09:00";
+        return iso;
+      }
+    }
+    return s;
+  }
+
+  function setNativeValue(el, rawValue) {
+    const value = normalizeDateValue(el, rawValue);
     const tag = (el.tagName || "").toUpperCase();
     try {
       el.dispatchEvent(
@@ -274,6 +466,10 @@
       )?.set;
       if (setter) setter.call(el, value);
       else el.value = value;
+      const t = (el.getAttribute("type") || "").toLowerCase();
+      if (t === "date" && !el.value && /^\d{4}-\d{2}-\d{2}$/.test(value)) {
+        try { el.valueAsDate = new Date(value + "T00:00:00Z"); } catch (_) {}
+      }
     } else if (tag === "TEXTAREA") {
       const setter = Object.getOwnPropertyDescriptor(
         window.HTMLTextAreaElement.prototype,
@@ -309,6 +505,94 @@
       el.dispatchEvent(new Event("input", { bubbles: true, cancelable: true }));
     }
     el.dispatchEvent(new Event("change", { bubbles: true, cancelable: true }));
+    el.dispatchEvent(new Event("blur", { bubbles: true }));
+  }
+
+  function isCustomCombobox(el) {
+    if (!el) return false;
+    const role = (el.getAttribute("role") || "").toLowerCase();
+    const hasPopup = (el.getAttribute("aria-haspopup") || "").toLowerCase();
+    if (role === "combobox" || hasPopup === "listbox" || hasPopup === "menu") return true;
+    const cls = typeof el.className === "string" ? el.className : "";
+    return /(select2-selection|ant-select-selector|MuiSelect-select|custom-select|combobox)/i.test(cls);
+  }
+
+  function readComboboxOptions(el) {
+    const opts = [];
+    const seen = new Set();
+    const ctrlId = el.getAttribute("aria-controls") || el.getAttribute("aria-owns") || "";
+    const roots = [];
+    if (ctrlId) {
+      ctrlId.split(/\s+/).forEach((id) => {
+        const node = document.getElementById(id);
+        if (node) roots.push(node);
+      });
+    }
+    for (const r of roots) {
+      const items = r.querySelectorAll('[role="option"], li, [data-value]');
+      for (let i = 0; i < Math.min(items.length, 15); i++) {
+        const txt = String(items[i].innerText || items[i].textContent || "").replace(/\s+/g, " ").trim().slice(0, 60);
+        if (txt && !seen.has(txt)) {
+          seen.add(txt);
+          opts.push(txt);
+        }
+      }
+    }
+    return opts;
+  }
+
+  async function selectCustomComboboxOption(el, wantedRaw) {
+    const wanted = String(wantedRaw || "").trim().toLowerCase();
+    if (!wanted) return { status: "OPTION_NOT_FOUND", requested: "" };
+
+    try { el.scrollIntoView({ behavior: "instant", block: "center" }); } catch (_) {}
+    if (typeof el.focus === "function") {
+      try { el.focus({ preventScroll: true }); } catch (_) {}
+    }
+    try { el.click(); } catch (_) {}
+
+    const tag = (el.tagName || "").toUpperCase();
+    if (tag === "INPUT" || el.isContentEditable) {
+      setNativeValue(el, wantedRaw);
+    }
+    await new Promise((r) => setTimeout(r, 170));
+
+    const ctrlId = el.getAttribute("aria-controls") || el.getAttribute("aria-owns") || "";
+    const optionContainers = [];
+    if (ctrlId) {
+      ctrlId.split(/\s+/).forEach((id) => {
+        const node = document.getElementById(id);
+        if (node && isVisible(node)) optionContainers.push(node);
+      });
+    }
+    if (optionContainers.length === 0) {
+      document.querySelectorAll('[role="listbox"], [role="menu"], .select2-results__options, .ant-select-dropdown, .MuiMenu-list, .dropdown-menu.show')
+        .forEach((box) => { if (isVisible(box)) optionContainers.push(box); });
+    }
+
+    const candidates = [];
+    const optSel = '[role="option"], [role="menuitem"], .select2-results__option, .ant-select-item-option, .MuiMenuItem-root, li';
+    for (const box of optionContainers) {
+      box.querySelectorAll(optSel).forEach((o) => { if (isVisible(o)) candidates.push(o); });
+    }
+    if (candidates.length === 0) {
+      document.querySelectorAll('[role="option"]').forEach((o) => { if (isVisible(o)) candidates.push(o); });
+    }
+
+    let match = candidates.find((o) => String(o.innerText || o.textContent || "").replace(/\s+/g, " ").trim().toLowerCase() === wanted);
+    if (!match) {
+      match = candidates.find((o) => String(o.innerText || o.textContent || "").replace(/\s+/g, " ").trim().toLowerCase().includes(wanted));
+    }
+    if (!match) {
+      return { status: "OPTION_NOT_FOUND", requested: String(wantedRaw || "") };
+    }
+    try { match.scrollIntoView({ behavior: "instant", block: "nearest" }); } catch (_) {}
+    const rect = match.getBoundingClientRect();
+    const opts = { bubbles: true, cancelable: true, view: window, clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2 };
+    try { match.dispatchEvent(new MouseEvent("mousedown", opts)); } catch (_) {}
+    try { match.dispatchEvent(new MouseEvent("mouseup", opts)); } catch (_) {}
+    try { match.click(); } catch (_) {}
+    return { status: "OK" };
   }
 
   function hasBlockingCaptchaOnScreen() {
@@ -387,6 +671,7 @@
       const type = (el.getAttribute("type") || "").toLowerCase();
       const sens = isSensitive(el);
       const label = sens ? "" : getAccessibleLabel(el);
+      const pCtx = sens ? "" : getParentContext(el);
       const item = {
         id,
         tag,
@@ -399,6 +684,7 @@
         disabled: isDisabled(el),
         required: !!el.required || el.getAttribute("aria-required") === "true",
         hasValue: !sens && Boolean(el.value && String(el.value).length > 0),
+        parentContext: pCtx,
       };
       if (typeof el.checked === "boolean") item.checked = el.checked;
       const ariaExp = el.getAttribute("aria-expanded");
@@ -411,6 +697,9 @@
           opts.push(String(el.options[k].text || el.options[k].value || "").trim());
         }
         item.options = opts;
+      } else if (!sens && isCustomCombobox(el)) {
+        const comboOpts = readComboboxOptions(el);
+        if (comboOpts.length > 0) item.options = comboOpts;
       }
       elements.push(item);
     }
@@ -418,6 +707,7 @@
     const textExcerpt = document.body
       ? String(document.body.innerText || "").replace(/\s+/g, " ").trim().slice(0, IS_TOP ? 2500 : 700)
       : "";
+    const feedback = captureFormErrorsAndToasts(false);
 
     return {
       snapshot_id: snapshotId,
@@ -426,6 +716,8 @@
       captcha_detected: captchaDetected,
       elements,
       visible_text: textExcerpt,
+      form_errors: feedback.formErrors,
+      toasts: feedback.toasts,
     };
   }
 
@@ -440,6 +732,8 @@
     let captchaDetected = Boolean(topSnap.captcha_detected);
     let nextId = mergedElements.length + 1;
     const subTexts = [];
+    const mergedErrors = Array.isArray(topSnap.form_errors) ? topSnap.form_errors.slice() : [];
+    const mergedToasts = Array.isArray(topSnap.toasts) ? topSnap.toasts.slice() : [];
 
     if (IS_TOP && bgPort) {
       const subframes = await querySubframes({ cmd: "snapshot", snapshotId });
@@ -447,6 +741,16 @@
         const payload = sf && sf.payload;
         if (!payload) continue;
         if (payload.captcha_detected) captchaDetected = true;
+        if (Array.isArray(payload.form_errors)) {
+          for (const e of payload.form_errors) {
+            if (mergedErrors.length < 6 && !mergedErrors.includes(e)) mergedErrors.push(e);
+          }
+        }
+        if (Array.isArray(payload.toasts)) {
+          for (const t of payload.toasts) {
+            if (mergedToasts.length < 4 && !mergedToasts.includes(t)) mergedToasts.push(t);
+          }
+        }
         if (Array.isArray(payload.elements)) {
           for (const subEl of payload.elements) {
             if (mergedElements.length >= 95) break;
@@ -477,6 +781,8 @@
       captcha_detected: captchaDetected,
       elements: mergedElements,
       visible_text: combinedText,
+      form_errors: mergedErrors,
+      toasts: mergedToasts,
     };
   }
 
@@ -513,7 +819,11 @@
             observer.disconnect();
           } catch (_) {}
         }
-        const finalize = () => resolve(captureFingerprint());
+        const finalize = () => {
+          const fp = captureFingerprint();
+          const feedback = captureFormErrorsAndToasts(true);
+          resolve(Object.assign({}, fp, { formErrors: feedback.formErrors, toasts: feedback.toasts }));
+        };
         if (typeof requestAnimationFrame === "function") {
           requestAnimationFrame(() => finalize());
         } else {
@@ -857,6 +1167,9 @@
           };
         }
         if ((el.tagName || "").toUpperCase() !== "SELECT" || !el.options) {
+          if (isCustomCombobox(el)) {
+            return selectCustomComboboxOption(el, msg.value);
+          }
           return { status: "OPTION_NOT_FOUND", requested: String(msg.value || "") };
         }
         const wanted = String(msg.value || "").trim().toLowerCase();
@@ -873,7 +1186,10 @@
         if (matchIdx < 0) {
           return { status: "OPTION_NOT_FOUND", requested: String(msg.value || "") };
         }
-        el.selectedIndex = matchIdx;
+        const matchedOpt = el.options[matchIdx];
+        const selectSetter = window.HTMLSelectElement && Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, "value")?.set;
+        if (selectSetter) selectSetter.call(el, matchedOpt.value);
+        else el.selectedIndex = matchIdx;
         el.dispatchEvent(new Event("input", { bubbles: true }));
         el.dispatchEvent(new Event("change", { bubbles: true }));
         return { status: "OK" };

@@ -122,4 +122,77 @@ class AgentActionCacheTest {
         assertEquals("step 5 -> OK", compressed[1])
         assertEquals("step 12 -> OK", compressed.last())
     }
+
+    @Test
+    fun findSelfHealElement_disambiguatesByParentContextAndRejectsUnsafeElements() {
+        val snapshot = PageDomSnapshot(
+            url = "https://example.com/form",
+            title = "Application",
+            captchaDetected = false,
+            textExcerpt = "",
+            elements = listOf(
+                DomElementSnapshot(
+                    id = 10,
+                    tag = "input",
+                    type = "tel",
+                    label = "Phone",
+                    sensitive = false,
+                    requiresApproval = false,
+                    parentContext = "Applicant Info"
+                ),
+                DomElementSnapshot(
+                    id = 11,
+                    tag = "input",
+                    type = "tel",
+                    label = "Phone",
+                    sensitive = false,
+                    requiresApproval = false,
+                    parentContext = "Nominee Info"
+                ),
+                DomElementSnapshot(
+                    id = 12,
+                    tag = "button",
+                    type = "button",
+                    label = "Submit Application",
+                    sensitive = false,
+                    requiresApproval = true,
+                    parentContext = "Actions"
+                ),
+                DomElementSnapshot(
+                    id = 13,
+                    tag = "input",
+                    type = "password",
+                    label = "PIN",
+                    sensitive = true,
+                    requiresApproval = false,
+                    parentContext = "Security"
+                )
+            )
+        )
+
+        val nomineeMatch = AgentActionCacheLogic.findSelfHealElement(
+            snapshot = snapshot,
+            expectedLabel = "Phone",
+            expectedTag = "input",
+            expectedType = "tel",
+            expectedParentContext = "Nominee Info"
+        )
+        assertNotNull(nomineeMatch)
+        assertEquals(11, nomineeMatch?.element?.id)
+
+        assertNull(
+            AgentActionCacheLogic.findSelfHealElement(
+                snapshot = snapshot,
+                expectedLabel = "Submit Application",
+                expectedTag = "button"
+            )
+        )
+        assertNull(
+            AgentActionCacheLogic.findSelfHealElement(
+                snapshot = snapshot,
+                expectedLabel = "PIN",
+                expectedTag = "input"
+            )
+        )
+    }
 }

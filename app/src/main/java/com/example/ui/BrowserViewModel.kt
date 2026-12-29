@@ -26,6 +26,7 @@ import com.example.data.ThemeMode
 import com.example.data.WebRtcPolicy
 import com.example.agent.AgentActionCacheLogic
 import com.example.agent.AgentActionCacheStore
+import com.example.agent.AgentAutofillLogic
 import com.example.agent.AgentAutofillVault
 import com.example.agent.AgentBackendClient
 import com.example.agent.AgentBatchItem
@@ -40,6 +41,7 @@ import com.example.agent.AgentStepAction
 import com.example.agent.AgentTaskCheckpoint
 import com.example.agent.AiProvider
 import com.example.agent.AutofillProfile
+import com.example.agent.DomElementSnapshot
 import com.example.agent.AgentExecutionMode
 import com.example.agent.AgentResearchClient
 import com.example.agent.AgentResearchLogic
@@ -277,6 +279,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             InternalUrls.FLAGS -> "Experiments"
             InternalUrls.SETTINGS -> "Settings"
             InternalUrls.AI_PROVIDERS -> "AI Providers"
+            InternalUrls.AUTOFILL -> "Autofill Profile"
             InternalUrls.BOOKMARKS -> "Bookmarks"
             InternalUrls.HISTORY -> "History"
             InternalUrls.DOWNLOADS -> "Downloads"
@@ -673,33 +676,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun setPinExtensionsButton(enabled: Boolean) = updateSettings { it.copy(pinExtensionsButton = enabled) }
     fun setMascotAnimationMode(mode: MascotAnimationMode) = updateSettings { it.copy(mascotAnimationMode = mode) }
     fun setBlockPopups(enabled: Boolean) = updateSettings { it.copy(blockPopups = enabled) }
-    fun setAutoResumeAfterHandover(enabled: Boolean) = updateSettings { it.copy(autoResumeAfterHandover = enabled) }
-
-    fun saveAutofillProfile(profile: AutofillProfile) {
-        val ctx = getApplication<Application>().applicationContext
-        viewModelScope.launch {
-            val saved = AgentAutofillVault.save(ctx, profile)
-            _uiState.update {
-                it.copy(
-                    autofillProfile = saved,
-                    snackbarMessage = "Autofill profile encrypted & saved (${saved.filledFieldCount()} fields)"
-                )
-            }
-        }
-    }
-
-    fun clearAutofillProfile() {
-        val ctx = getApplication<Application>().applicationContext
-        viewModelScope.launch {
-            AgentAutofillVault.clearAll(ctx)
-            _uiState.update {
-                it.copy(
-                    autofillProfile = AutofillProfile(),
-                    snackbarMessage = "Cleared encrypted autofill profile"
-                )
-            }
-        }
-    }
     fun setAutoResumeAfterHandover(enabled: Boolean) = updateSettings { it.copy(autoResumeAfterHandover = enabled) }
 
     fun saveAutofillProfile(profile: AutofillProfile) {
@@ -1138,7 +1114,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         data object PausedOrBlocked : AgentActionResult
         data class Executed(
             val verification: AgentSafetyGuard.ActionVerification,
-            val needsVisionRetry: Boolean = false
+            val needsVisionRetry: Boolean = false,
+            val updatedSnapshot: PageDomSnapshot? = null
         ) : AgentActionResult
     }
 
@@ -2128,6 +2105,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private data class SelfHealOutcome(
+        val status: DomActionStatus,
+        val freshSnapshot: PageDomSnapshot,
+        val matchedElement: DomElementSnapshot
+    )
+
     private suspend fun executeAgentAction(
         decision: AgentStepAction,
         snapshot: PageDomSnapshot?,
@@ -2136,6 +2119,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         if (decision.action == "batch" && decision.batch.isNotEmpty()) {
             var anyChanged = false
             val summaries = mutableListOf<String>()
+            var activeSnap = snapshot
             for ((idx, item) in decision.batch.take(5).withIndex()) {
                 val sub = AgentStepAction(
                     action = item.action,
@@ -2145,7 +2129,20 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     key = item.key,
                     direction = item.direction
                 )
-                when (val subRes = executeSingleAgentAction(sub, snapshot, bypassApproval = false)) {
+                val matchedFromBatch = if (item.parentContext.isNotBlank() && activeSnap != null) {
+                    activeSnap.elements.firstOrNull {
+                        it.id == item.targetId && it.parentContext.equals(item.parentContext, ignoreCase = true)
+                    } ?: AgentActionCacheLogic.findSelfHealElement(
+                        snapshot = activeSnap,
+                        expectedLabel = item.expectedLabel,
+                        expectedParentContext = item.parentContext
+                    )?.element
+                } else null
+                val effectiveSub = if (matchedFromBatch != null && matchedFromBatch.id != sub.targetId) {
+                    sub.copy(targetId = matchedFromBatch.id)
+                } else sub
+
+                when (val subRes = executeSingleAgentAction(effectiveSub, activeSnap, bypassApproval = false)) {
                     is AgentActionResult.PausedOrBlocked -> {
                         if (anyChanged) {
                             appendAgentMessage("system", "Batch stopped safely at item ${idx + 1}: ${summaries.joinToString(" | ")}", badge = "BATCH")
@@ -2153,6 +2150,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         return AgentActionResult.PausedOrBlocked
                     }
                     is AgentActionResult.Executed -> {
+                        if (subRes.updatedSnapshot != null) {
+                            activeSnap = subRes.updatedSnapshot
+                        }
                         anyChanged = anyChanged || subRes.verification.changed
                         summaries.add("#${idx + 1} ${item.action}: ${if (subRes.verification.changed) "OK" else "no change"}")
                         if (!subRes.verification.changed) {
@@ -2161,7 +2161,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                                     changed = anyChanged,
                                     summary = "Batch paused at #${idx + 1}: ${subRes.verification.summary}"
                                 ),
-                                needsVisionRetry = subRes.needsVisionRetry
+                                needsVisionRetry = subRes.needsVisionRetry,
+                                updatedSnapshot = activeSnap
                             )
                         }
                     }
@@ -2171,7 +2172,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 AgentSafetyGuard.ActionVerification(
                     changed = anyChanged,
                     summary = "Batch completed (${summaries.joinToString(" • ")})."
-                )
+                ),
+                updatedSnapshot = activeSnap
             )
         }
         return executeSingleAgentAction(decision, snapshot, bypassApproval)
@@ -2199,6 +2201,61 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             delay(250L)
         }
         return getActiveSession()
+    }
+
+    private suspend fun trySelfHealDomAction(
+        session: GeckoSession,
+        action: String,
+        originalTargetId: Int,
+        expectedLabel: String,
+        originalElement: com.example.agent.DomElementSnapshot?,
+        textToApply: String = ""
+    ): SelfHealOutcome? {
+        if (expectedLabel.isBlank()) return null
+        val freshSnap = AgentGeckoBridge.takeSnapshot(session) ?: return null
+        val match = AgentActionCacheLogic.findSelfHealElement(
+            snapshot = freshSnap,
+            expectedLabel = expectedLabel,
+            expectedTag = originalElement?.tag.orEmpty(),
+            expectedRole = originalElement?.role.orEmpty(),
+            expectedType = originalElement?.type.orEmpty(),
+            expectedParentContext = originalElement?.parentContext.orEmpty()
+        ) ?: return null
+
+        appendAgentMessage(
+            "system",
+            "Self-healed stale #$originalTargetId -> #${match.element.id} (\"${match.element.label.take(40)}\") (${match.reason}).",
+            badge = "SELF-HEAL"
+        )
+        val retriedStatus = when (action) {
+            "click" -> AgentGeckoBridge.clickElementGuarded(
+                session = session,
+                snapshotId = freshSnap.snapshotId,
+                targetId = match.element.id,
+                expectedLabel = match.element.label
+            )
+            "type" -> AgentGeckoBridge.typeIntoElementGuarded(
+                session = session,
+                snapshotId = freshSnap.snapshotId,
+                targetId = match.element.id,
+                text = textToApply,
+                expectedLabel = match.element.label
+            )
+            "select" -> AgentGeckoBridge.selectOptionGuarded(
+                session = session,
+                snapshotId = freshSnap.snapshotId,
+                targetId = match.element.id,
+                valueOrLabel = textToApply,
+                expectedLabel = match.element.label
+            )
+            else -> return null
+        }
+        return SelfHealOutcome(retriedStatus, freshSnap, match.element)
+    }
+
+    private fun scrubFeedback(list: List<String>): List<String> {
+        val profile = _uiState.value.autofillProfile
+        return list.map { AgentAutofillLogic.redactVaultSecrets(it, profile) }
     }
 
     private suspend fun executeSingleAgentAction(
@@ -2246,22 +2303,46 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 goBack()
                 delay(250L)
                 val active = getActiveSession()
-                val afterFp = active?.let { AgentGeckoBridge.waitForDomStable(it, maxWaitMs = 3500L, quietMs = 450L) }
-                AgentActionResult.Executed(AgentSafetyGuard.verifyActionOutcome("navigate", beforeFp, afterFp))
+                val outcome = active?.let { AgentGeckoBridge.waitForDomStableWithFeedback(it, maxWaitMs = 3500L, quietMs = 450L) }
+                AgentActionResult.Executed(
+                    AgentSafetyGuard.verifyActionOutcome(
+                        action = "navigate",
+                        before = beforeFp,
+                        after = outcome?.fingerprint,
+                        formErrors = scrubFeedback(outcome?.formErrors.orEmpty()),
+                        toasts = scrubFeedback(outcome?.toasts.orEmpty())
+                    )
+                )
             }
             "forward" -> {
                 goForward()
                 delay(250L)
                 val active = getActiveSession()
-                val afterFp = active?.let { AgentGeckoBridge.waitForDomStable(it, maxWaitMs = 3500L, quietMs = 450L) }
-                AgentActionResult.Executed(AgentSafetyGuard.verifyActionOutcome("navigate", beforeFp, afterFp))
+                val outcome = active?.let { AgentGeckoBridge.waitForDomStableWithFeedback(it, maxWaitMs = 3500L, quietMs = 450L) }
+                AgentActionResult.Executed(
+                    AgentSafetyGuard.verifyActionOutcome(
+                        action = "navigate",
+                        before = beforeFp,
+                        after = outcome?.fingerprint,
+                        formErrors = scrubFeedback(outcome?.formErrors.orEmpty()),
+                        toasts = scrubFeedback(outcome?.toasts.orEmpty())
+                    )
+                )
             }
             "reload" -> {
                 reloadOrStop()
                 delay(250L)
                 val active = getActiveSession()
-                val afterFp = active?.let { AgentGeckoBridge.waitForDomStable(it, maxWaitMs = 4000L, quietMs = 450L) }
-                AgentActionResult.Executed(AgentSafetyGuard.verifyActionOutcome("navigate", beforeFp, afterFp))
+                val outcome = active?.let { AgentGeckoBridge.waitForDomStableWithFeedback(it, maxWaitMs = 4000L, quietMs = 450L) }
+                AgentActionResult.Executed(
+                    AgentSafetyGuard.verifyActionOutcome(
+                        action = "navigate",
+                        before = beforeFp,
+                        after = outcome?.fingerprint,
+                        formErrors = scrubFeedback(outcome?.formErrors.orEmpty()),
+                        toasts = scrubFeedback(outcome?.toasts.orEmpty())
+                    )
+                )
             }
             "read_page" -> {
                 if (session == null) {
@@ -2275,7 +2356,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                             AgentSafetyGuard.ActionVerification(changed = false, summary = "Could not extract main content.")
                         )
                     } else {
-                        activeExtractedText = readable.text
+                        activeExtractedText = AgentAutofillLogic.redactVaultSecrets(readable.text, _uiState.value.autofillProfile)
                         AgentActionResult.Executed(
                             AgentSafetyGuard.ActionVerification(
                                 changed = true,
@@ -2291,9 +2372,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 } else {
                     when (val status = AgentGeckoBridge.pressKey(session, decision.key, allowApprovedSubmit = bypassApproval)) {
                         is DomActionStatus.Success -> {
-                            val afterFp = AgentGeckoBridge.waitForDomStable(session, maxWaitMs = 3000L, quietMs = 420L)
+                            val outcome = AgentGeckoBridge.waitForDomStableWithFeedback(session, maxWaitMs = 3000L, quietMs = 420L)
                             AgentActionResult.Executed(
-                                AgentSafetyGuard.verifyActionOutcome("press_key", beforeFp, afterFp)
+                                AgentSafetyGuard.verifyActionOutcome(
+                                    action = "press_key",
+                                    before = beforeFp,
+                                    after = outcome.fingerprint,
+                                    formErrors = scrubFeedback(outcome.formErrors),
+                                    toasts = scrubFeedback(outcome.toasts)
+                                )
                             )
                         }
                         is DomActionStatus.ApprovalRequired -> {
@@ -2325,12 +2412,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     navigate(decision.url)
                     val activeSession = waitForActiveWebPageReady(timeoutMs = 10_000L)
                     val afterTabUrl = _uiState.value.activeTab.url
-                    val afterFp = activeSession?.takeIf { GeckoEngine.hasBridgePort(it) }?.let {
-                        AgentGeckoBridge.waitForDomStable(it, maxWaitMs = 3500L, quietMs = 450L)
+                    val outcome = activeSession?.takeIf { GeckoEngine.hasBridgePort(it) }?.let {
+                        AgentGeckoBridge.waitForDomStableWithFeedback(it, maxWaitMs = 3500L, quietMs = 450L)
                     }
                     val urlActuallyChanged = !InternalUrls.isInternal(afterTabUrl) &&
                         !afterTabUrl.equals(beforeTabUrl, ignoreCase = true)
-                    val verification = if (urlActuallyChanged && beforeFp == null) {
+                    val verification = if (urlActuallyChanged && (beforeFp == null || outcome?.fingerprint == null)) {
                         AgentSafetyGuard.ActionVerification(
                             changed = true,
                             summary = "Opened $afterTabUrl"
@@ -2339,7 +2426,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         AgentSafetyGuard.verifyActionOutcome(
                             action = "navigate",
                             before = beforeFp,
-                            after = afterFp
+                            after = outcome?.fingerprint,
+                            formErrors = scrubFeedback(outcome?.formErrors.orEmpty()),
+                            toasts = scrubFeedback(outcome?.toasts.orEmpty())
                         )
                     }
                     AgentActionResult.Executed(verification)
@@ -2374,9 +2463,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 } else {
                     when (val status = AgentGeckoBridge.clickAtPoint(session, decision.x, decision.y)) {
                         is DomActionStatus.Success -> {
-                            val afterFp = AgentGeckoBridge.waitForDomStable(session, maxWaitMs = 4000L, quietMs = 480L)
+                            val outcome = AgentGeckoBridge.waitForDomStableWithFeedback(session, maxWaitMs = 4000L, quietMs = 480L)
                             AgentActionResult.Executed(
-                                AgentSafetyGuard.verifyActionOutcome("click", beforeFp, afterFp)
+                                AgentSafetyGuard.verifyActionOutcome(
+                                    action = "click",
+                                    before = beforeFp,
+                                    after = outcome.fingerprint,
+                                    formErrors = scrubFeedback(outcome.formErrors),
+                                    toasts = scrubFeedback(outcome.toasts)
+                                )
                             )
                         }
                         else -> handleDomGuardFailure(action = "click_xy", targetId = -1, status = status)
@@ -2388,17 +2483,27 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     AgentActionResult.PausedOrBlocked
                 } else {
                     val expectedLabel = decision.expectedLabel.ifBlank { targetEl?.label.orEmpty() }
-                    when (
-                        val status = AgentGeckoBridge.clickElementGuarded(
-                            session = session,
-                            snapshotId = snapshot?.snapshotId ?: 0L,
-                            targetId = decision.targetId,
-                            expectedLabel = expectedLabel
-                        )
-                    ) {
+                    var activeTargetId = decision.targetId
+                    var activeTargetEl = targetEl
+                    var updatedSnap: PageDomSnapshot? = null
+                    var status = AgentGeckoBridge.clickElementGuarded(
+                        session = session,
+                        snapshotId = snapshot?.snapshotId ?: 0L,
+                        targetId = activeTargetId,
+                        expectedLabel = expectedLabel
+                    )
+                    if (status is DomActionStatus.StaleSnapshot || status is DomActionStatus.NotFound || status is DomActionStatus.LabelMismatch) {
+                        trySelfHealDomAction(session, "click", activeTargetId, expectedLabel, targetEl)?.let { healed ->
+                            status = healed.status
+                            updatedSnap = healed.freshSnapshot
+                            activeTargetEl = healed.matchedElement
+                            activeTargetId = healed.matchedElement.id
+                        }
+                    }
+                    when (status) {
                         is DomActionStatus.Success -> {
-                            if (targetEl?.tag == "input" && targetEl.type.equals("file", ignoreCase = true)) {
-                                activeAgentHistory.add("click(#${decision.targetId} file_input) -> Opened file picker")
+                            if (activeTargetEl?.tag == "input" && activeTargetEl.type.equals("file", ignoreCase = true)) {
+                                activeAgentHistory.add("click(#$activeTargetId file_input) -> Opened file picker")
                                 enterHumanHandover(
                                     reason = "ফাইল পিকার খোলা হয়েছে — ফাইল সিলেক্ট করে Hand Back চাপুন।",
                                     badge = "FILE PICKER",
@@ -2409,16 +2514,19 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                                 )
                                 return AgentActionResult.PausedOrBlocked
                             }
-                            val afterFp = AgentGeckoBridge.waitForDomStable(session, maxWaitMs = 4000L, quietMs = 480L)
+                            val outcome = AgentGeckoBridge.waitForDomStableWithFeedback(session, maxWaitMs = 4000L, quietMs = 480L)
                             AgentActionResult.Executed(
-                                AgentSafetyGuard.verifyActionOutcome(
+                                verification = AgentSafetyGuard.verifyActionOutcome(
                                     action = "click",
                                     before = beforeFp,
-                                    after = afterFp
-                                )
+                                    after = outcome.fingerprint,
+                                    formErrors = scrubFeedback(outcome.formErrors),
+                                    toasts = scrubFeedback(outcome.toasts)
+                                ),
+                                updatedSnapshot = updatedSnap
                             )
                         }
-                        else -> handleDomGuardFailure(action = "click", targetId = decision.targetId, status = status)
+                        else -> handleDomGuardFailure(action = "click", targetId = activeTargetId, status = status)
                     }
                 }
             }
@@ -2430,31 +2538,68 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 if (session == null) {
                     AgentActionResult.PausedOrBlocked
                 } else {
-                    val expectedLabel = decision.expectedLabel.ifBlank { targetEl?.label.orEmpty() }
-                    val beforeLen = AgentGeckoBridge.getInputLength(session, decision.targetId)
-                    when (
-                        val status = AgentGeckoBridge.typeIntoElementGuarded(
-                            session = session,
-                            snapshotId = snapshot?.snapshotId ?: 0L,
-                            targetId = decision.targetId,
-                            text = decision.text,
-                            expectedLabel = expectedLabel
+                    val activePageUrl = snapshot?.url?.ifBlank { _uiState.value.activeTab.url } ?: _uiState.value.activeTab.url
+                    val resolution = AgentAutofillLogic.resolveVaultPlaceholders(
+                        rawText = decision.text,
+                        pageUrl = activePageUrl,
+                        profile = _uiState.value.autofillProfile
+                    )
+                    if (resolution is AgentAutofillLogic.VaultResolution.Blocked) {
+                        appendAgentMessage("safety", resolution.reason, badge = "VAULT GUARD")
+                        return AgentActionResult.Executed(
+                            AgentSafetyGuard.ActionVerification(changed = false, summary = resolution.reason)
                         )
-                    ) {
+                    }
+                    val resolved = resolution as AgentAutofillLogic.VaultResolution.Resolved
+                    val textToInject = if (targetEl?.type.equals("date", ignoreCase = true)) {
+                        AgentSafetyGuard.normalizeDateForHtmlInput(resolved.valueToType) ?: resolved.valueToType
+                    } else {
+                        resolved.valueToType
+                    }
+                    if (resolved.keysUsed.isNotEmpty()) {
+                        appendAgentMessage(
+                            "system",
+                            "Injected ${resolved.keysUsed.joinToString(", ") { "{{VAULT:$it}}" }} locally on-device (LLM never saw raw value).",
+                            badge = "VAULT"
+                        )
+                    }
+
+                    val expectedLabel = decision.expectedLabel.ifBlank { targetEl?.label.orEmpty() }
+                    var activeTargetId = decision.targetId
+                    var updatedSnap: PageDomSnapshot? = null
+                    val beforeLen = AgentGeckoBridge.getInputLength(session, activeTargetId)
+                    var status = AgentGeckoBridge.typeIntoElementGuarded(
+                        session = session,
+                        snapshotId = snapshot?.snapshotId ?: 0L,
+                        targetId = activeTargetId,
+                        text = textToInject,
+                        expectedLabel = expectedLabel
+                    )
+                    if (status is DomActionStatus.StaleSnapshot || status is DomActionStatus.NotFound || status is DomActionStatus.LabelMismatch) {
+                        trySelfHealDomAction(session, "type", activeTargetId, expectedLabel, targetEl, textToApply = textToInject)?.let { healed ->
+                            status = healed.status
+                            updatedSnap = healed.freshSnapshot
+                            activeTargetId = healed.matchedElement.id
+                        }
+                    }
+                    when (status) {
                         is DomActionStatus.Success -> {
-                            val afterFp = AgentGeckoBridge.waitForDomStable(session, maxWaitMs = 2200L, quietMs = 400L)
-                            val afterLen = AgentGeckoBridge.getInputLength(session, decision.targetId)
+                            val outcome = AgentGeckoBridge.waitForDomStableWithFeedback(session, maxWaitMs = 2200L, quietMs = 400L)
+                            val afterLen = AgentGeckoBridge.getInputLength(session, activeTargetId)
                             AgentActionResult.Executed(
-                                AgentSafetyGuard.verifyActionOutcome(
+                                verification = AgentSafetyGuard.verifyActionOutcome(
                                     action = "type",
                                     before = beforeFp,
-                                    after = afterFp,
+                                    after = outcome.fingerprint,
                                     beforeInputLen = beforeLen,
-                                    afterInputLen = afterLen
-                                )
+                                    afterInputLen = afterLen,
+                                    formErrors = scrubFeedback(outcome.formErrors),
+                                    toasts = scrubFeedback(outcome.toasts)
+                                ),
+                                updatedSnapshot = updatedSnap
                             )
                         }
-                        else -> handleDomGuardFailure(action = "type", targetId = decision.targetId, status = status)
+                        else -> handleDomGuardFailure(action = "type", targetId = activeTargetId, status = status)
                     }
                 }
             }
@@ -2467,26 +2612,37 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     AgentActionResult.PausedOrBlocked
                 } else {
                     val expectedLabel = decision.expectedLabel.ifBlank { targetEl?.label.orEmpty() }
-                    when (
-                        val status = AgentGeckoBridge.selectOptionGuarded(
-                            session = session,
-                            snapshotId = snapshot?.snapshotId ?: 0L,
-                            targetId = decision.targetId,
-                            valueOrLabel = decision.text,
-                            expectedLabel = expectedLabel
-                        )
-                    ) {
+                    var activeTargetId = decision.targetId
+                    var updatedSnap: PageDomSnapshot? = null
+                    var status = AgentGeckoBridge.selectOptionGuarded(
+                        session = session,
+                        snapshotId = snapshot?.snapshotId ?: 0L,
+                        targetId = activeTargetId,
+                        valueOrLabel = decision.text,
+                        expectedLabel = expectedLabel
+                    )
+                    if (status is DomActionStatus.StaleSnapshot || status is DomActionStatus.NotFound || status is DomActionStatus.LabelMismatch) {
+                        trySelfHealDomAction(session, "select", activeTargetId, expectedLabel, targetEl, textToApply = decision.text)?.let { healed ->
+                            status = healed.status
+                            updatedSnap = healed.freshSnapshot
+                            activeTargetId = healed.matchedElement.id
+                        }
+                    }
+                    when (status) {
                         is DomActionStatus.Success -> {
-                            val afterFp = AgentGeckoBridge.waitForDomStable(session, maxWaitMs = 2200L, quietMs = 400L)
+                            val outcome = AgentGeckoBridge.waitForDomStableWithFeedback(session, maxWaitMs = 2200L, quietMs = 400L)
                             AgentActionResult.Executed(
-                                AgentSafetyGuard.verifyActionOutcome(
+                                verification = AgentSafetyGuard.verifyActionOutcome(
                                     action = "select",
                                     before = beforeFp,
-                                    after = afterFp
-                                )
+                                    after = outcome.fingerprint,
+                                    formErrors = scrubFeedback(outcome.formErrors),
+                                    toasts = scrubFeedback(outcome.toasts)
+                                ),
+                                updatedSnapshot = updatedSnap
                             )
                         }
-                        else -> handleDomGuardFailure(action = "select", targetId = decision.targetId, status = status)
+                        else -> handleDomGuardFailure(action = "select", targetId = activeTargetId, status = status)
                     }
                 }
             }

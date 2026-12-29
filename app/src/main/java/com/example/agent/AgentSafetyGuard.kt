@@ -210,22 +210,40 @@ object AgentSafetyGuard {
         before: DomFingerprint?,
         after: DomFingerprint?,
         beforeInputLen: Int? = null,
-        afterInputLen: Int? = null
+        afterInputLen: Int? = null,
+        formErrors: List<String> = emptyList(),
+        toasts: List<String> = emptyList()
     ): ActionVerification {
         val normAction = action.trim().lowercase()
+        val feedbackSuffix = buildString {
+            if (formErrors.isNotEmpty()) {
+                append(" | FORM_ERRORS: ")
+                append(formErrors.take(4).joinToString("; ") { it.take(90) })
+            }
+            if (toasts.isNotEmpty()) {
+                append(" | TOAST: ")
+                append(toasts.take(3).joinToString("; ") { it.take(90) })
+            }
+        }
+        val hasFeedback = formErrors.isNotEmpty() || toasts.isNotEmpty()
+
         if (normAction == "done" || normAction == "handoff" || normAction == "dom_snapshot") {
-            return ActionVerification(changed = true, summary = "Completed $normAction.")
+            return ActionVerification(changed = true, summary = "Completed $normAction.$feedbackSuffix")
         }
         if (before == null || after == null) {
             return ActionVerification(
-                changed = false,
-                summary = "Could not verify page state after $normAction."
+                changed = hasFeedback,
+                summary = if (hasFeedback) {
+                    "Captured page feedback after $normAction.$feedbackSuffix"
+                } else {
+                    "Could not verify page state after $normAction."
+                }
             )
         }
         if (before.url != after.url && after.url.isNotBlank()) {
             return ActionVerification(
                 changed = true,
-                summary = "URL changed to ${after.url.take(120)}."
+                summary = "URL changed to ${after.url.take(120)}.$feedbackSuffix"
             )
         }
 
@@ -239,12 +257,12 @@ object AgentSafetyGuard {
                 if (beforeInputLen != null && afterInputLen != null && afterInputLen >= 0 && beforeInputLen != afterInputLen) {
                     ActionVerification(
                         changed = true,
-                        summary = "Input length updated ($beforeInputLen -> $afterInputLen chars)."
+                        summary = "Input length updated ($beforeInputLen -> $afterInputLen chars).$feedbackSuffix"
                     )
-                } else if (elemDelta != 0 || kotlin.math.abs(textDelta) >= 8 || kotlin.math.abs(heightDelta) >= 24) {
+                } else if (elemDelta != 0 || kotlin.math.abs(textDelta) >= 8 || kotlin.math.abs(heightDelta) >= 24 || hasFeedback) {
                     ActionVerification(
                         changed = true,
-                        summary = "Page updated after typing (elements ${before.elementCount} -> ${after.elementCount})."
+                        summary = "Page updated after typing (elements ${before.elementCount} -> ${after.elementCount}).$feedbackSuffix"
                     )
                 } else {
                     ActionVerification(
@@ -267,23 +285,28 @@ object AgentSafetyGuard {
                 }
             }
             "navigate" -> {
-                if (elemDelta != 0 || kotlin.math.abs(textDelta) >= 8 || after.readyState == "complete" && before.readyState != "complete") {
+                if (elemDelta != 0 || kotlin.math.abs(textDelta) >= 8 || (after.readyState == "complete" && before.readyState != "complete")) {
                     ActionVerification(
                         changed = true,
-                        summary = "Page reloaded/navigated (${after.elementCount} elements)."
+                        summary = "Page reloaded/navigated (${after.elementCount} elements).$feedbackSuffix"
                     )
                 } else {
                     ActionVerification(
                         changed = false,
-                        summary = "Page did not change after navigate request."
+                        summary = "Page did not change after navigate request.$feedbackSuffix"
                     )
                 }
             }
             else -> {
-                if (elemDelta != 0 || kotlin.math.abs(textDelta) >= 8 || kotlin.math.abs(scrollDelta) >= 24 || kotlin.math.abs(heightDelta) >= 24) {
+                if (elemDelta != 0 || kotlin.math.abs(textDelta) >= 8 || kotlin.math.abs(scrollDelta) >= 24 || kotlin.math.abs(heightDelta) >= 24 || hasFeedback) {
+                    val detail = if (hasFeedback && elemDelta == 0 && kotlin.math.abs(textDelta) < 8) {
+                        "Captured inline feedback after $normAction."
+                    } else {
+                        "DOM updated after $normAction (elements ${before.elementCount} -> ${after.elementCount}, text ${if (textDelta >= 0) "+$textDelta" else "$textDelta"} chars)."
+                    }
                     ActionVerification(
                         changed = true,
-                        summary = "DOM updated after $normAction (elements ${before.elementCount} -> ${after.elementCount}, text ${if (textDelta >= 0) "+$textDelta" else "$textDelta"} chars)."
+                        summary = "$detail$feedbackSuffix"
                     )
                 } else {
                     ActionVerification(
@@ -293,6 +316,49 @@ object AgentSafetyGuard {
                 }
             }
         }
+    }
+
+    /**
+     * Normalizes common date representations (ISO YYYY-MM-DD, DD/MM/YYYY, DD-MM-YYYY, "14 May 2026")
+     * into HTML `<input type="date">` ISO format `YYYY-MM-DD`, or returns null if unrecognized.
+     */
+    fun normalizeDateForHtmlInput(raw: String): String? {
+        val clean = raw.trim()
+        if (clean.isEmpty()) return null
+        Regex("""^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$""").matchEntire(clean)?.let { m ->
+            val y = m.groupValues[1].toIntOrNull() ?: return null
+            val mo = m.groupValues[2].toIntOrNull() ?: return null
+            val d = m.groupValues[3].toIntOrNull() ?: return null
+            if (mo in 1..12 && d in 1..31 && y in 1900..2100) {
+                return String.format(java.util.Locale.US, "%04d-%02d-%02d", y, mo, d)
+            }
+        }
+        Regex("""^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$""").matchEntire(clean)?.let { m ->
+            val a = m.groupValues[1].toIntOrNull() ?: return null
+            val b = m.groupValues[2].toIntOrNull() ?: return null
+            val y = m.groupValues[3].toIntOrNull() ?: return null
+            if (y !in 1900..2100) return null
+            // Prefer DD/MM/YYYY when a > 12 or default international format; if b > 12 treat as MM/DD/YYYY
+            val (day, month) = if (b > 12 && a in 1..12) b to a else a to b
+            if (month in 1..12 && day in 1..31) {
+                return String.format(java.util.Locale.US, "%04d-%02d-%02d", y, month, day)
+            }
+        }
+        val monthMap = mapOf(
+            "jan" to 1, "january" to 1, "feb" to 2, "february" to 2, "mar" to 3, "march" to 3,
+            "apr" to 4, "april" to 4, "may" to 5, "jun" to 6, "june" to 6,
+            "jul" to 7, "july" to 7, "aug" to 8, "august" to 8, "sep" to 9, "sept" to 9, "september" to 9,
+            "oct" to 10, "october" to 10, "nov" to 11, "november" to 11, "dec" to 12, "december" to 12
+        )
+        Regex("""^(\d{1,2})\s+([a-zA-Z]+),?\s+(\d{4})$""").matchEntire(clean)?.let { m ->
+            val d = m.groupValues[1].toIntOrNull() ?: return null
+            val mo = monthMap[m.groupValues[2].lowercase()] ?: return null
+            val y = m.groupValues[3].toIntOrNull() ?: return null
+            if (d in 1..31 && y in 1900..2100) {
+                return String.format(java.util.Locale.US, "%04d-%02d-%02d", y, mo, d)
+            }
+        }
+        return null
     }
 }
 

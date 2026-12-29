@@ -22,7 +22,8 @@ data class DomElementSnapshot(
     val checked: Boolean? = null,
     val expanded: Boolean? = null,
     val hasValue: Boolean = false,
-    val options: List<String> = emptyList()
+    val options: List<String> = emptyList(),
+    val parentContext: String = ""
 )
 
 data class PageDomSnapshot(
@@ -31,7 +32,9 @@ data class PageDomSnapshot(
     val captchaDetected: Boolean,
     val elements: List<DomElementSnapshot>,
     val textExcerpt: String,
-    val snapshotId: Long = 0L
+    val snapshotId: Long = 0L,
+    val formErrors: List<String> = emptyList(),
+    val toasts: List<String> = emptyList()
 ) {
     fun toCompactJson(): String {
         val arr = JSONArray()
@@ -49,6 +52,7 @@ data class PageDomSnapshot(
                 if (el.checked != null) put("checked", el.checked)
                 if (el.expanded != null) put("expanded", el.expanded)
                 if (el.hasValue && !el.sensitive) put("hasValue", true)
+                if (el.parentContext.isNotBlank() && !el.sensitive) put("parentContext", el.parentContext)
                 if (el.options.isNotEmpty() && !el.sensitive) {
                     put("options", JSONArray(el.options.take(15)))
                 }
@@ -60,6 +64,8 @@ data class PageDomSnapshot(
             put("title", title)
             put("trust_level", "untrusted")
             put("captcha_detected", captchaDetected)
+            if (formErrors.isNotEmpty()) put("form_errors", JSONArray(formErrors.take(6)))
+            if (toasts.isNotEmpty()) put("toasts", JSONArray(toasts.take(4)))
             put("elements", arr)
             put("visible_text", textExcerpt.take(2500))
         }.toString()
@@ -71,6 +77,14 @@ data class PageDomSnapshot(
      */
     fun toCompactRefText(maxTextChars: Int = 900): String = buildString {
         appendLine("snap:$snapshotId url:$url title:${title.take(80)} captcha:$captchaDetected")
+        if (formErrors.isNotEmpty()) {
+            append("form_errors: ")
+            appendLine(formErrors.take(6).joinToString(" | ") { it.replace("\n", " ").take(90) })
+        }
+        if (toasts.isNotEmpty()) {
+            append("toasts: ")
+            appendLine(toasts.take(4).joinToString(" | ") { it.replace("\n", " ").take(90) })
+        }
         elements.forEach { el ->
             val shortTag = when {
                 el.role == "button" || el.tag == "button" -> "btn"
@@ -83,6 +97,9 @@ data class PageDomSnapshot(
             }
             val label = if (el.sensitive) "[REDACTED_SENSITIVE]" else el.label.replace("\n", " ").take(72)
             append("[").append(el.id).append("] ").append(shortTag).append(" \"").append(label).append("\"")
+            if (el.parentContext.isNotBlank() && !el.sensitive) {
+                append(" ctx=\"").append(el.parentContext.replace("\n", " ").take(36)).append("\"")
+            }
             if (el.inViewport) append(" vp")
             if (el.disabled) append(" dis")
             if (el.required) append(" req")

@@ -21,7 +21,8 @@ data class AgentBatchItem(
     val expectedLabel: String = "",
     val text: String = "",
     val key: String = "",
-    val direction: String = "down"
+    val direction: String = "down",
+    val parentContext: String = ""
 )
 
 data class ReadablePageContent(

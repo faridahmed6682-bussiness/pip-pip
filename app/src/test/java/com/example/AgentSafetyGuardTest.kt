@@ -244,4 +244,64 @@ class AgentSafetyGuardTest {
         assertFalse(cp.copy(currentStep = AgentSafetyGuard.MAX_AGENT_STEPS).canResume)
         assertFalse(cp.copy(goal = "   ").canResume)
     }
+
+    @Test
+    fun verifyActionOutcomeCapturesInlineFormErrorsAndToasts() {
+        val before = AgentSafetyGuard.DomFingerprint(
+            url = "https://example.com/form",
+            readyState = "complete",
+            elementCount = 10,
+            textLength = 300,
+            scrollY = 0,
+            scrollHeight = 900
+        )
+        val same = before.copy()
+        val outcome = AgentSafetyGuard.verifyActionOutcome(
+            action = "click",
+            before = before,
+            after = same,
+            formErrors = listOf("NID must be 10 or 17 digits"),
+            toasts = listOf("Saved draft")
+        )
+        assertTrue(outcome.changed)
+        assertTrue(outcome.summary.contains("FORM_ERRORS: NID must be 10 or 17 digits"))
+        assertTrue(outcome.summary.contains("TOAST: Saved draft"))
+    }
+
+    @Test
+    fun dateNormalizationFormatsIsoDatesForHtmlInput() {
+        assertEquals("2026-05-14", AgentSafetyGuard.normalizeDateForHtmlInput("2026-05-14"))
+        assertEquals("2026-05-14", AgentSafetyGuard.normalizeDateForHtmlInput("14/05/2026"))
+        assertEquals("2026-05-14", AgentSafetyGuard.normalizeDateForHtmlInput("05/14/2026"))
+        assertEquals("2026-05-14", AgentSafetyGuard.normalizeDateForHtmlInput("14 May 2026"))
+        assertNull(AgentSafetyGuard.normalizeDateForHtmlInput("not-a-date"))
+    }
+
+    @Test
+    fun compactSnapshotRendersParentContextFormErrorsAndToasts() {
+        val snap = PageDomSnapshot(
+            url = "https://apply.gov.bd/form",
+            title = "Application",
+            captchaDetected = false,
+            elements = listOf(
+                DomElementSnapshot(
+                    id = 1,
+                    tag = "input",
+                    type = "tel",
+                    label = "Phone",
+                    sensitive = false,
+                    requiresApproval = false,
+                    parentContext = "Nominee Info"
+                )
+            ),
+            textExcerpt = "Please fill fields",
+            snapshotId = 7L,
+            formErrors = listOf("Phone is required"),
+            toasts = listOf("Session extended")
+        )
+        val compact = snap.toCompactRefText()
+        assertTrue(compact.contains("ctx=\"Nominee Info\""))
+        assertTrue(compact.contains("form_errors: Phone is required"))
+        assertTrue(compact.contains("toasts: Session extended"))
+    }
 }

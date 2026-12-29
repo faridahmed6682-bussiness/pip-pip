@@ -7,6 +7,12 @@ import org.json.JSONObject
 import org.mozilla.geckoview.GeckoSession
 import java.util.concurrent.atomic.AtomicLong
 
+data class DomStabilityOutcome(
+    val fingerprint: AgentSafetyGuard.DomFingerprint?,
+    val formErrors: List<String> = emptyList(),
+    val toasts: List<String> = emptyList()
+)
+
 /**
  * CSP-safe GeckoView bridge for Pip Pip Agent. Communicates over the built-in
  * pip_pip_gecko_bridge WebExtension native messaging port rather than eval().
@@ -14,6 +20,16 @@ import java.util.concurrent.atomic.AtomicLong
 object AgentGeckoBridge {
 
     private val snapshotCounter = AtomicLong(System.currentTimeMillis() / 1000L)
+
+    private fun parseStringArray(arr: JSONArray?, limit: Int = 6): List<String> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length().coerceAtMost(limit)) {
+                val item = arr.optString(i).trim()
+                if (item.isNotEmpty()) add(item)
+            }
+        }
+    }
 
     suspend fun takeSnapshot(session: GeckoSession): PageDomSnapshot? {
         val snapId = snapshotCounter.incrementAndGet()
@@ -37,13 +53,14 @@ object AgentGeckoBridge {
                 } else emptyList()
                 val checked = if (el.has("checked")) el.optBoolean("checked") else null
                 val expanded = if (el.has("expanded")) el.optBoolean("expanded") else null
+                val sensitive = el.optBoolean("sensitive")
                 add(
                     DomElementSnapshot(
                         id = el.optInt("id"),
                         tag = el.optString("tag"),
                         type = el.optString("type"),
                         label = el.optString("label"),
-                        sensitive = el.optBoolean("sensitive"),
+                        sensitive = sensitive,
                         requiresApproval = el.optBoolean("requiresApproval"),
                         role = el.optString("role"),
                         inViewport = el.optBoolean("inViewport", true),
@@ -52,7 +69,8 @@ object AgentGeckoBridge {
                         checked = checked,
                         expanded = expanded,
                         hasValue = el.optBoolean("hasValue"),
-                        options = options
+                        options = options,
+                        parentContext = if (sensitive) "" else el.optString("parentContext", "")
                     )
                 )
             }
@@ -63,7 +81,9 @@ object AgentGeckoBridge {
             captchaDetected = obj.optBoolean("captcha_detected"),
             elements = elements,
             textExcerpt = obj.optString("visible_text"),
-            snapshotId = obj.optLong("snapshot_id", snapId)
+            snapshotId = obj.optLong("snapshot_id", snapId),
+            formErrors = parseStringArray(obj.optJSONArray("form_errors"), limit = 6),
+            toasts = parseStringArray(obj.optJSONArray("toasts"), limit = 4)
         )
     }
 
@@ -84,7 +104,13 @@ object AgentGeckoBridge {
         session: GeckoSession,
         maxWaitMs: Long = 3500L,
         quietMs: Long = 450L
-    ): AgentSafetyGuard.DomFingerprint? {
+    ): AgentSafetyGuard.DomFingerprint? = waitForDomStableWithFeedback(session, maxWaitMs, quietMs).fingerprint
+
+    suspend fun waitForDomStableWithFeedback(
+        session: GeckoSession,
+        maxWaitMs: Long = 3500L,
+        quietMs: Long = 450L
+    ): DomStabilityOutcome {
         val res = GeckoEngine.sendBridgeCommand(
             session = session,
             cmd = "wait_stable",
@@ -94,18 +120,22 @@ object AgentGeckoBridge {
             timeoutMs = (maxWaitMs + 1500L).coerceAtMost(7500L)
         )
         if (res != null && res.has("url")) {
-            return AgentSafetyGuard.DomFingerprint(
-                url = res.optString("url"),
-                readyState = res.optString("readyState", "complete"),
-                elementCount = res.optInt("elementCount"),
-                textLength = res.optInt("textLength"),
-                scrollY = res.optInt("scrollY"),
-                scrollHeight = res.optInt("scrollHeight")
+            return DomStabilityOutcome(
+                fingerprint = AgentSafetyGuard.DomFingerprint(
+                    url = res.optString("url"),
+                    readyState = res.optString("readyState", "complete"),
+                    elementCount = res.optInt("elementCount"),
+                    textLength = res.optInt("textLength"),
+                    scrollY = res.optInt("scrollY"),
+                    scrollHeight = res.optInt("scrollHeight")
+                ),
+                formErrors = parseStringArray(res.optJSONArray("formErrors"), limit = 6),
+                toasts = parseStringArray(res.optJSONArray("toasts"), limit = 4)
             )
         }
         // Fallback fingerprint capture if bridge timed out
         delay(220L)
-        return captureFingerprint(session)
+        return DomStabilityOutcome(fingerprint = captureFingerprint(session))
     }
 
     suspend fun readPageClean(session: GeckoSession): ReadablePageContent? {
