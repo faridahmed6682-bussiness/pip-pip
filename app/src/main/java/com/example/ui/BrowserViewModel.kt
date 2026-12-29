@@ -700,6 +700,33 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             }
         }
     }
+    fun setAutoResumeAfterHandover(enabled: Boolean) = updateSettings { it.copy(autoResumeAfterHandover = enabled) }
+
+    fun saveAutofillProfile(profile: AutofillProfile) {
+        val ctx = getApplication<Application>().applicationContext
+        viewModelScope.launch {
+            val saved = AgentAutofillVault.save(ctx, profile)
+            _uiState.update {
+                it.copy(
+                    autofillProfile = saved,
+                    snackbarMessage = "Autofill profile encrypted & saved (${saved.filledFieldCount()} fields)"
+                )
+            }
+        }
+    }
+
+    fun clearAutofillProfile() {
+        val ctx = getApplication<Application>().applicationContext
+        viewModelScope.launch {
+            AgentAutofillVault.clearAll(ctx)
+            _uiState.update {
+                it.copy(
+                    autofillProfile = AutofillProfile(),
+                    snackbarMessage = "Cleared encrypted autofill profile"
+                )
+            }
+        }
+    }
 
     // --- Offline Companion Queue & Connectivity Auto-Load ---
     fun setConnectivityStatus(offline: Boolean) {

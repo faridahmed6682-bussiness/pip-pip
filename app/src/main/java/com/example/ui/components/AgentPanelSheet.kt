@@ -598,6 +598,12 @@ fun AgentPanelOverlay(
                                 testTag = "agent_autofill_chip"
                             )
                             CompactToolPill(
+                                label = "Profile",
+                                icon = Icons.Default.Badge,
+                                onClick = onOpenAutofill,
+                                testTag = "agent_autofill_chip"
+                            )
+                            CompactToolPill(
                                 label = if (detent == AgentSheetDetent.EXPANDED) "Compact" else "Tall",
                                 icon = if (detent == AgentSheetDetent.EXPANDED) {
                                     Icons.Default.KeyboardArrowDown
