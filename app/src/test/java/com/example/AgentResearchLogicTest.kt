@@ -89,6 +89,18 @@ class AgentResearchLogicTest {
             "https://aistudio.google.com",
             AgentResearchLogic.resolveQuickStartUrl("গুগল এআই স্টুডিও তে লগিন করে দাও")
         )
+        assertEquals(
+            AgentExecutionMode.NAVIGATE,
+            AgentResearchLogic.resolveExecutionMode(
+                goal = "lovable ai te প্রম্পট দিয়ে ওয়েবসাইট বানিয়ে নাও",
+                selectedMode = AgentExecutionMode.AUTO,
+                activeTabIsInternal = true
+            )
+        )
+        assertEquals(
+            "https://lovable.dev",
+            AgentResearchLogic.resolveQuickStartUrl("lovable ai te প্রম্পট দিয়ে ওয়েবসাইট বানিয়ে নাও")
+        )
     }
 
     @Test

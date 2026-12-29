@@ -72,8 +72,10 @@ fun SettingsScreen(
     onNavigate: (String) -> Unit,
     onSetMascotAnimationMode: (MascotAnimationMode) -> Unit = {},
     onSetBlockPopups: (Boolean) -> Unit = {},
+    onSetAutoResumeAfterHandover: (Boolean) -> Unit = {},
     aiKeyCount: Int = 0,
     aiRoutingLabel: String = "Auto (By Task)",
+    autofillFieldCount: Int = 0,
     modifier: Modifier = Modifier
 ) {
     var showWebRtcDialog by remember { mutableStateOf(false) }
@@ -111,6 +113,24 @@ fun SettingsScreen(
                         subtitle = "$aiKeyCount/3 keys saved • $aiRoutingLabel — Gemini 3.5 Flash Lite, Hydrogen, Helium, Groq & OpenRouter free fallback.",
                         onClick = { onNavigate(InternalUrls.AI_PROVIDERS) },
                         tag = "settings_ai_providers"
+                    )
+                    HorizontalDivider()
+                    ClickableSettingRow(
+                        title = "Autofill Profile Vault",
+                        subtitle = if (autofillFieldCount > 0) {
+                            "$autofillFieldCount non-sensitive fields encrypted on-device for registration & job forms."
+                        } else {
+                            "Save name, email, phone & bio (AES-GCM encrypted; never passwords/cards)."
+                        },
+                        onClick = { onNavigate(InternalUrls.AUTOFILL) },
+                        tag = "settings_autofill_profile"
+                    )
+                    HorizontalDivider()
+                    ToggleSettingRow(
+                        title = "Auto-resume after handover",
+                        subtitle = "Automatically hand back control to the agent once login/CAPTCHA completion is detected.",
+                        checked = settings.autoResumeAfterHandover,
+                        onCheckedChange = onSetAutoResumeAfterHandover
                     )
                 }
             }

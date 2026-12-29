@@ -67,6 +67,7 @@ import com.example.data.ThemeMode
 import com.example.ui.components.AgentPanelOverlay
 import com.example.ui.components.BrowserToolbar
 import com.example.ui.components.FindInPageBar
+import com.example.ui.components.FloatingAgentPill
 import com.example.ui.components.GeckoBrowserHost
 import com.example.ui.components.MascotMood
 import com.example.ui.components.OverflowMenuOverlay
@@ -74,6 +75,7 @@ import com.example.ui.components.PipPipMascot
 import com.example.ui.components.ReaderModeSheet
 import com.example.ui.components.ShieldPopupDialog
 import com.example.ui.screens.AiProvidersScreen
+import com.example.ui.screens.AutofillProfileScreen
 import com.example.ui.screens.BookmarksScreen
 import com.example.ui.screens.ChromeUrlsScreen
 import com.example.ui.screens.DevToolsScreen
@@ -503,8 +505,10 @@ private fun MunsiBrowserApp(
                                 onNavigate = viewModel::navigate,
                                 onSetMascotAnimationMode = viewModel::setMascotAnimationMode,
                                 onSetBlockPopups = viewModel::setBlockPopups,
+                                onSetAutoResumeAfterHandover = viewModel::setAutoResumeAfterHandover,
                                 aiKeyCount = state.aiKeyConfig.configuredCount(),
-                                aiRoutingLabel = state.aiKeyConfig.routingPreference.label
+                                aiRoutingLabel = state.aiKeyConfig.routingPreference.label,
+                                autofillFieldCount = state.autofillProfile.filledFieldCount()
                             )
 
                             InternalUrls.AI_PROVIDERS -> AiProvidersScreen(
@@ -516,6 +520,13 @@ private fun MunsiBrowserApp(
                                 onClearAllKeys = viewModel::clearAllAiKeys,
                                 onTestProvider = viewModel::testAiProvider,
                                 onDismissTestStatus = viewModel::dismissAiTestStatus,
+                                onBack = { viewModel.navigate(InternalUrls.SETTINGS) }
+                            )
+
+                            InternalUrls.AUTOFILL -> AutofillProfileScreen(
+                                profile = state.autofillProfile,
+                                onSaveProfile = viewModel::saveAutofillProfile,
+                                onClearProfile = viewModel::clearAutofillProfile,
                                 onBack = { viewModel.navigate(InternalUrls.SETTINGS) }
                             )
 
@@ -557,6 +568,8 @@ private fun MunsiBrowserApp(
                     isRunning = state.agentRunning,
                     currentStep = state.agentStep,
                     captchaHandover = state.agentCaptchaHandover,
+                    handoverReason = state.agentHandoverReason,
+                    handoverReadyToResume = state.agentHandoverReadyToResume,
                     pendingApproval = state.agentPendingApproval,
                     planSteps = state.agentPlanSteps,
                     resumableCheckpoint = state.agentResumableCheckpoint,
@@ -582,8 +595,31 @@ private fun MunsiBrowserApp(
                         viewModel.setShowAgentPanel(false)
                         viewModel.navigate(InternalUrls.AI_PROVIDERS)
                     },
+                    onOpenAutofill = {
+                        viewModel.setShowAgentPanel(false)
+                        viewModel.navigate(InternalUrls.AUTOFILL)
+                    },
                     onClose = { viewModel.setShowAgentPanel(false) },
                     modifier = Modifier.align(androidx.compose.ui.Alignment.BottomCenter)
+                )
+            }
+
+            val hasActiveBgTabs = state.bgAgentTabs.any {
+                it.status == com.example.agent.BgAgentTabProgress.Status.LOADING ||
+                    it.status == com.example.agent.BgAgentTabProgress.Status.EXTRACTING
+            }
+            if (!state.showAgentPanel && !state.showTabSwitcher &&
+                (state.agentRunning || state.agentCaptchaHandover || hasActiveBgTabs)
+            ) {
+                FloatingAgentPill(
+                    isRunning = state.agentRunning,
+                    currentStep = state.agentStep,
+                    captchaHandover = state.agentCaptchaHandover,
+                    handoverReadyToResume = state.agentHandoverReadyToResume,
+                    bgAgentTabs = state.bgAgentTabs,
+                    onExpand = { viewModel.setShowAgentPanel(true) },
+                    onHandBack = viewModel::resumeAgentAfterCaptcha,
+                    onStop = viewModel::stopAgent
                 )
             }
 

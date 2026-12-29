@@ -26,6 +26,7 @@ import com.example.data.ThemeMode
 import com.example.data.WebRtcPolicy
 import com.example.agent.AgentActionCacheLogic
 import com.example.agent.AgentActionCacheStore
+import com.example.agent.AgentAutofillVault
 import com.example.agent.AgentBackendClient
 import com.example.agent.AgentBatchItem
 import com.example.agent.AgentGeckoBridge
@@ -38,6 +39,7 @@ import com.example.agent.AgentSafetyGuard
 import com.example.agent.AgentStepAction
 import com.example.agent.AgentTaskCheckpoint
 import com.example.agent.AiProvider
+import com.example.agent.AutofillProfile
 import com.example.agent.AgentExecutionMode
 import com.example.agent.AgentResearchClient
 import com.example.agent.AgentResearchLogic
@@ -98,6 +100,8 @@ data class BrowserUiState(
     val agentStep: Int = 0,
     val agentMessages: List<AgentChatMessage> = emptyList(),
     val agentCaptchaHandover: Boolean = false,
+    val agentHandoverReason: String = "",
+    val agentHandoverReadyToResume: Boolean = false,
     val agentPendingApproval: PendingAgentApproval? = null,
     val agentPlanSteps: List<AgentPlanStep> = emptyList(),
     val agentResumableCheckpoint: AgentTaskCheckpoint? = null,
@@ -119,7 +123,9 @@ data class BrowserUiState(
     val aiTestSucceeded: Boolean? = null,
     // Recently closed non-incognito tabs & action cache count
     val recentlyClosedTabs: List<BrowserTab> = emptyList(),
-    val actionCacheCount: Int = 0
+    val actionCacheCount: Int = 0,
+    // Encrypted non-sensitive autofill profile (AES-GCM via AgentAutofillVault)
+    val autofillProfile: AutofillProfile = AutofillProfile()
 ) {
     val activeTab: BrowserTab
         get() = tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
@@ -178,6 +184,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             val offlineQueue = store.loadOfflineQueue()
             val downloads = store.loadDownloads()
             val aiKeyConfig = AgentKeyVault.load(application.applicationContext)
+            val autofillProfile = AgentAutofillVault.load(application.applicationContext)
             val cachedActions = AgentActionCacheStore.load(application.applicationContext)
 
             val syncedSettings = settings.copy(
@@ -197,6 +204,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     offlineQueue = offlineQueue,
                     downloads = downloads,
                     aiKeyConfig = aiKeyConfig,
+                    autofillProfile = autofillProfile,
                     actionCacheCount = cachedActions.size,
                     agentResumableCheckpoint = savedCheckpoint,
                     agentPlanSteps = savedCheckpoint?.plan.orEmpty(),
@@ -665,6 +673,33 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun setPinExtensionsButton(enabled: Boolean) = updateSettings { it.copy(pinExtensionsButton = enabled) }
     fun setMascotAnimationMode(mode: MascotAnimationMode) = updateSettings { it.copy(mascotAnimationMode = mode) }
     fun setBlockPopups(enabled: Boolean) = updateSettings { it.copy(blockPopups = enabled) }
+    fun setAutoResumeAfterHandover(enabled: Boolean) = updateSettings { it.copy(autoResumeAfterHandover = enabled) }
+
+    fun saveAutofillProfile(profile: AutofillProfile) {
+        val ctx = getApplication<Application>().applicationContext
+        viewModelScope.launch {
+            val saved = AgentAutofillVault.save(ctx, profile)
+            _uiState.update {
+                it.copy(
+                    autofillProfile = saved,
+                    snackbarMessage = "Autofill profile encrypted & saved (${saved.filledFieldCount()} fields)"
+                )
+            }
+        }
+    }
+
+    fun clearAutofillProfile() {
+        val ctx = getApplication<Application>().applicationContext
+        viewModelScope.launch {
+            AgentAutofillVault.clearAll(ctx)
+            _uiState.update {
+                it.copy(
+                    autofillProfile = AutofillProfile(),
+                    snackbarMessage = "Cleared encrypted autofill profile"
+                )
+            }
+        }
+    }
 
     // --- Offline Companion Queue & Connectivity Auto-Load ---
     fun setConnectivityStatus(offline: Boolean) {
@@ -1047,6 +1082,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     // --- Built-in MV3 Pip Pip Agent Controller ---
     private var agentJob: Job? = null
+    private var handoverWatchJob: Job? = null
     private var pendingApprovalAction: AgentStepAction? = null
     private var pendingApprovalSnapshot: PageDomSnapshot? = null
     private var activeAgentGoal: String = ""
@@ -1054,6 +1090,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private var activeAgentPlan: List<AgentPlanStep> = emptyList()
     private var activeExtractedText: String = ""
     private var requestVisionNextStep: Boolean = false
+    private var rejectedPrematureHandoff = false
     private val loopGuard = AgentLoopGuard()
     private val activeBgSessions = CopyOnWriteArrayList<GeckoSession>()
 
@@ -1204,10 +1241,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun stopAgent() {
         agentJob?.cancel()
         agentJob = null
+        handoverWatchJob?.cancel()
+        handoverWatchJob = null
         closeAllBgAgentSessions()
         pendingApprovalAction = null
         pendingApprovalSnapshot = null
         requestVisionNextStep = false
+        rejectedPrematureHandoff = false
         loopGuard.reset()
         if (activeAgentGoal.isNotBlank() && _uiState.value.agentStep > 0) {
             persistAgentCheckpoint(AgentTaskCheckpoint.Status.PAUSED)
@@ -1216,6 +1256,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             it.copy(
                 agentRunning = false,
                 agentCaptchaHandover = false,
+                agentHandoverReason = "",
+                agentHandoverReadyToResume = false,
                 agentPendingApproval = null,
                 bgAgentTabs = it.bgAgentTabs.map { t ->
                     if (t.status == BgAgentTabProgress.Status.LOADING ||
@@ -1304,12 +1346,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
 
         agentJob?.cancel()
+        handoverWatchJob?.cancel()
+        handoverWatchJob = null
         closeAllBgAgentSessions()
         activeAgentGoal = normalizedGoal
         activeAgentHistory.clear()
         activeAgentPlan = emptyList()
         activeExtractedText = ""
         requestVisionNextStep = false
+        rejectedPrematureHandoff = false
         loopGuard.reset()
         pendingApprovalAction = null
         pendingApprovalSnapshot = null
@@ -1337,6 +1382,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 agentPlanSteps = emptyList(),
                 agentResumableCheckpoint = null,
                 agentCaptchaHandover = false,
+                agentHandoverReason = "",
+                agentHandoverReadyToResume = false,
                 agentPendingApproval = null,
                 bgAgentTabs = emptyList(),
                 agentSources = emptyList()
@@ -1615,10 +1662,99 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun resumeAgentAfterCaptcha() {
-        _uiState.update { it.copy(agentCaptchaHandover = false, agentRunning = true) }
-        appendAgentMessage("system", "Resuming after verification…")
+        handoverWatchJob?.cancel()
+        handoverWatchJob = null
+        _uiState.update {
+            it.copy(
+                agentCaptchaHandover = false,
+                agentHandoverReason = "",
+                agentHandoverReadyToResume = false,
+                agentRunning = true
+            )
+        }
+        appendAgentMessage("system", "Handed back to Pip Pip Agent — continuing…", badge = "HAND BACK")
         val next = (_uiState.value.agentStep + 1).coerceAtMost(AgentSafetyGuard.MAX_AGENT_STEPS)
         launchAgentLoop(startStep = next)
+    }
+
+    private fun enterHumanHandover(
+        reason: String,
+        badge: String,
+        baselineUrl: String,
+        hadCaptcha: Boolean,
+        hadSensitive: Boolean,
+        hadFileInput: Boolean = false
+    ) {
+        _uiState.update {
+            it.copy(
+                agentRunning = false,
+                agentCaptchaHandover = true,
+                agentHandoverReason = reason,
+                agentHandoverReadyToResume = false
+            )
+        }
+        appendAgentMessage("safety", reason, badge = badge)
+        startHandoverCompletionWatcher(baselineUrl, hadCaptcha, hadSensitive, hadFileInput)
+    }
+
+    private fun startHandoverCompletionWatcher(
+        baselineUrl: String,
+        hadCaptcha: Boolean,
+        hadSensitive: Boolean,
+        hadFileInput: Boolean = false
+    ) {
+        handoverWatchJob?.cancel()
+        handoverWatchJob = viewModelScope.launch {
+            delay(1800L)
+            repeat(120) {
+                val state = _uiState.value
+                if (!state.agentCaptchaHandover || state.agentRunning) return@launch
+                var completed = false
+                val currentUrl = state.activeTab.url
+                if (!InternalUrls.isInternal(currentUrl) &&
+                    !currentUrl.equals(baselineUrl, ignoreCase = true) &&
+                    !state.activeTab.isLoading
+                ) {
+                    completed = true
+                }
+                if (!completed) {
+                    val session = getActiveSession()
+                    if (session != null && GeckoEngine.hasBridgePort(session) && !state.activeTab.isLoading) {
+                        val snap = AgentGeckoBridge.takeSnapshot(session)
+                        if (snap != null) {
+                            val captchaCleared = hadCaptcha && !snap.captchaDetected
+                            val sensitiveCleared = hadSensitive && snap.elements.none { it.sensitive }
+                            val fileSelected = hadFileInput && snap.elements.any {
+                                it.tag == "input" && it.type == "file" && it.hasValue
+                            }
+                            if (captchaCleared || sensitiveCleared || fileSelected) {
+                                completed = true
+                            }
+                        }
+                    }
+                }
+                if (completed) {
+                    _uiState.update { it.copy(agentHandoverReadyToResume = true) }
+                    val cur = _uiState.value
+                    if (cur.settings.autoResumeAfterHandover && cur.agentPendingApproval == null) {
+                        appendAgentMessage(
+                            "system",
+                            "কাজ সম্পন্ন শনাক্ত হয়েছে — স্বয়ংক্রিয়ভাবে এজেন্ট চালু হচ্ছে…",
+                            badge = "AUTO-RESUME"
+                        )
+                        delay(1200L)
+                        val refreshed = _uiState.value
+                        if (refreshed.agentCaptchaHandover && !refreshed.agentRunning &&
+                            refreshed.settings.autoResumeAfterHandover && refreshed.agentPendingApproval == null
+                        ) {
+                            resumeAgentAfterCaptcha()
+                        }
+                    }
+                    return@launch
+                }
+                delay(1800L)
+            }
+        }
     }
 
     fun approvePendingAgentAction() {
@@ -1724,11 +1860,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
                     if (snapshot.captchaDetected) {
                         persistAgentCheckpoint(AgentTaskCheckpoint.Status.PAUSED, step = step)
-                        _uiState.update { it.copy(agentRunning = false, agentCaptchaHandover = true) }
-                        appendAgentMessage(
-                            "safety",
-                            "CAPTCHA detected. Handed over to you — solve it on the page, then tap Resume.",
-                            badge = "CAPTCHA"
+                        enterHumanHandover(
+                            reason = "CAPTCHA দেখা গেছে — পেজে ভেরিফাই করে নিচে Hand Back চাপুন।",
+                            badge = "CAPTCHA",
+                            baselineUrl = snapshot.url.ifBlank { tab.url },
+                            hadCaptcha = true,
+                            hadSensitive = snapshot.elements.any { it.sensitive }
                         )
                         return@launch
                     }
@@ -1780,7 +1917,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                             extractedPageText = activeExtractedText,
                             viewportImageJpegBase64 = visionBase64,
                             roleMode = roleMode,
-                            keyConfig = _uiState.value.aiKeyConfig
+                            keyConfig = _uiState.value.aiKeyConfig,
+                            autofillProfile = _uiState.value.autofillProfile
                         ).getOrElse { err ->
                             persistAgentCheckpoint(AgentTaskCheckpoint.Status.PAUSED, step = step)
                             _uiState.update { it.copy(agentRunning = false) }
@@ -1837,9 +1975,40 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                             return@launch
                         }
                         "handoff" -> {
-                            persistAgentCheckpoint(AgentTaskCheckpoint.Status.PAUSED, step = step)
-                            _uiState.update { it.copy(agentRunning = false, agentCaptchaHandover = true) }
-                            return@launch
+                            val hasSensitiveOnScreen = snapshot.elements.any { it.sensitive }
+                            val hasInteractiveInput = snapshot.elements.any {
+                                !it.sensitive && !it.disabled &&
+                                    (it.tag == "textarea" || it.role == "textbox" ||
+                                        (it.tag == "input" && it.type != "hidden"))
+                            }
+                            if (!rejectedPrematureHandoff &&
+                                !snapshot.captchaDetected &&
+                                !hasSensitiveOnScreen &&
+                                hasInteractiveInput
+                            ) {
+                                rejectedPrematureHandoff = true
+                                activeAgentHistory.add(
+                                    "SYSTEM_GUARD: Handoff rejected because NO password/OTP field or CAPTCHA is blocking this page and an input/prompt box IS visible. Type into the prompt/input or click the login button directly!"
+                                )
+                                appendAgentMessage(
+                                    "system",
+                                    "পেজে কোনো পাসওয়ার্ড/ক্যাপচা নেই — এজেন্ট নিজেই প্রম্পট/ইনপুট চেষ্টা করছে…",
+                                    badge = "AUTO-RETRY"
+                                )
+                            } else {
+                                persistAgentCheckpoint(AgentTaskCheckpoint.Status.PAUSED, step = step)
+                                val reason = decision.thought.ifBlank {
+                                    "লগইন বা ভেরিফিকেশন পেজে শেষ করে নিচে Hand Back চাপুন।"
+                                }
+                                enterHumanHandover(
+                                    reason = reason,
+                                    badge = "HANDOVER",
+                                    baselineUrl = snapshot.url.ifBlank { tab.url },
+                                    hadCaptcha = snapshot.captchaDetected,
+                                    hadSensitive = hasSensitiveOnScreen
+                                )
+                                return@launch
+                            }
                         }
                         else -> {
                             when (val result = executeAgentAction(decision, snapshot, bypassApproval = false)) {
@@ -2201,6 +2370,18 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         )
                     ) {
                         is DomActionStatus.Success -> {
+                            if (targetEl?.tag == "input" && targetEl.type.equals("file", ignoreCase = true)) {
+                                activeAgentHistory.add("click(#${decision.targetId} file_input) -> Opened file picker")
+                                enterHumanHandover(
+                                    reason = "ফাইল পিকার খোলা হয়েছে — ফাইল সিলেক্ট করে Hand Back চাপুন।",
+                                    badge = "FILE PICKER",
+                                    baselineUrl = _uiState.value.activeTab.url,
+                                    hadCaptcha = false,
+                                    hadSensitive = false,
+                                    hadFileInput = true
+                                )
+                                return AgentActionResult.PausedOrBlocked
+                            }
                             val afterFp = AgentGeckoBridge.waitForDomStable(session, maxWaitMs = 4000L, quietMs = 480L)
                             AgentActionResult.Executed(
                                 AgentSafetyGuard.verifyActionOutcome(
@@ -2376,6 +2557,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         agentJob?.cancel()
+        handoverWatchJob?.cancel()
         activeBgSessions.forEach { GeckoEngine.detachSession(it) }
         activeBgSessions.clear()
         sessions.values.forEach { GeckoEngine.detachSession(it) }

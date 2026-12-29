@@ -3,12 +3,17 @@
   window.__pipPipBridgeInitialized = true;
 
   const NATIVE_APP = "pippip_bridge";
+  const IS_TOP = window.self === window.top;
+  const frameRouteMap = new Map();
+  let bgPort = null;
+  let relayCounter = 0;
+  const pendingRelays = new Map();
   const SENSITIVE_RE =
     /(pass(word|code)?|pwd|(^|[^a-z0-9])(pin|otp|2fa|mfa|totp|cvv|cvc|csc|iban|ssn)([^a-z0-9]|$)|one[-_\s]?time|verif(y|ication)[-_\s]?code|card[-_\s]?(num|holder)|cc[-_\s]?(num|csc|exp|number)|credit[-_\s]?card|debit[-_\s]?card|expir(y|ation)|exp[-_\s]?date|routing[-_\s]?num|social[-_\s]?sec|bank[-_\s]?account)/i;
   const APPROVAL_RE =
-    /(pay|purchase|checkout|buy\s*now|place\s*order|order\s*now|confirm\s*order|transfer|send\s*money|send\s*payment|withdraw|submit|apply\s*now|final\s*submit|confirm\s*application|send\s*email|send\s*message|delete|remove\s*account|close\s*account|deactivate|sign\s*out|log\s*out|unsubscribe|পুলিশ|আবেদন\s*জমা|পেমেন্ট|পরিশোধ|কিনুন|অর্ডার\s*করুন|পাঠান|সাবমিট|জমা\s*দিন|নিশ্চিত\s*করুন|মুছে\s*ফেলুন|ডিলিট)/i;
-  const CAPTCHA_RE =
-    /(g-recaptcha|h-captcha|hcaptcha\.com|recaptcha\/api|challenges\.cloudflare\.com|cf-turnstile|cf-challenge|arkoselabs|funcaptcha|verify\s+you\s+are\s+human|i'?m\s+not\s+a\s+robot)/i;
+    /(pay|purchase|checkout|buy\s*now|place\s*order|order\s*now|confirm\s*order|transfer|send\s*money|send\s*payment|withdraw|final\s*submit|submit\s*form|submit\s*application|apply\s*now|confirm\s*application|send\s*email|send\s*message|delete|remove\s*account|close\s*account|deactivate|sign\s*out|log\s*out|unsubscribe|আবেদন\s*জমা|পেমেন্ট|পরিশোধ|কিনুন|অর্ডার\s*করুন|টাকা\s*পাঠান|জমা\s*দিন|মুছে\s*ফেলুন|ডিলিট)/i;
+  const CAPTCHA_VISIBLE_TEXT_RE =
+    /(verify\s+you\s+are\s+human|i'?m\s+not\s+a\s+robot|complete\s+the\s+security\s+check|checking\s+your\s+browser|just\s+a\s+moment|prove\s+you\s+are\s+human|আপনি\s+মানুষ\s+কিনা)/i;
 
   function collectRoots(root, out, depth) {
     if (!root || depth > 4) return;
@@ -277,7 +282,17 @@
       if (setter) setter.call(el, value);
       else el.value = value;
     } else if (el.isContentEditable) {
-      el.textContent = value;
+      let inserted = false;
+      try {
+        if (typeof el.focus === "function") el.focus({ preventScroll: true });
+        if (typeof document.execCommand === "function") {
+          document.execCommand("selectAll", false, null);
+          inserted = document.execCommand("insertText", false, value);
+        }
+      } catch (_) {}
+      if (!inserted || String(el.textContent || "").trim() === "") {
+        el.textContent = value;
+      }
     } else {
       el.value = value;
     }
@@ -296,25 +311,44 @@
     el.dispatchEvent(new Event("change", { bubbles: true, cancelable: true }));
   }
 
-  function takeSnapshot(snapshotId) {
+  function hasBlockingCaptchaOnScreen() {
+    // Only treat VISIBLE interactive challenge widgets or visible challenge text as CAPTCHA.
+    // Ignores invisible reCAPTCHA v3/Turnstile <script> tags in <head> and tiny background badges.
+    const widgetSelectors = [
+      'iframe[src*="recaptcha"]',
+      'iframe[src*="hcaptcha"]',
+      'iframe[src*="turnstile"]',
+      'iframe[src*="arkoselabs"]',
+      'iframe[src*="funcaptcha"]',
+      '.cf-turnstile',
+      '.g-recaptcha',
+      '.h-captcha',
+      '#cf-challenge-running'
+    ].join(", ");
+    const widgets = document.querySelectorAll(widgetSelectors);
+    for (let i = 0; i < widgets.length; i++) {
+      const w = widgets[i];
+      if (w.closest && w.closest(".grecaptcha-badge")) continue;
+      if ((w.getAttribute("data-size") || "").toLowerCase() === "invisible") continue;
+      if (!isVisible(w)) continue;
+      const r = w.getBoundingClientRect();
+      if (r.width >= 60 && r.height >= 36) {
+        return true;
+      }
+    }
+    const bodyText = document.body ? (document.body.innerText || "").slice(0, 2500) : "";
+    const titleText = document.title || "";
+    return CAPTCHA_VISIBLE_TEXT_RE.test(bodyText) || /^just a moment/i.test(titleText.trim());
+  }
+
+  function takeSnapshotLocal(snapshotId) {
     window.__pipPipSnapshotId = snapshotId;
-    const htmlHead = (
-      document.documentElement ? document.documentElement.innerHTML : ""
-    ).slice(0, 12000);
-    const hasCaptchaIframe = !!document.querySelector(
-      'iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"], .cf-turnstile, .g-recaptcha, .h-captcha'
-    );
-    const captchaDetected =
-      hasCaptchaIframe ||
-      CAPTCHA_RE.test(htmlHead) ||
-      CAPTCHA_RE.test(
-        document.body ? (document.body.innerText || "").slice(0, 4000) : ""
-      );
+    const captchaDetected = hasBlockingCaptchaOnScreen();
 
     const roots = [];
     collectRoots(document, roots, 0);
     const SEL =
-      'a, button, input, textarea, select, [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="checkbox"], [role="radio"], [role="option"], [role="switch"], [role="combobox"], [contenteditable="true"], [onclick]';
+      'a, button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [role="menuitem"], [role="tab"], [role="checkbox"], [role="radio"], [role="option"], [role="switch"], [role="combobox"], [contenteditable]:not([contenteditable="false"]), [onclick]';
 
     const inVp = [];
     const offVp = [];
@@ -341,7 +375,7 @@
       }
     }
 
-    const ordered = inVp.concat(offVp).slice(0, 90);
+    const ordered = inVp.concat(offVp).slice(0, IS_TOP ? 85 : 35);
     const elements = [];
     for (let i = 0; i < ordered.length; i++) {
       const el = ordered[i];
@@ -382,7 +416,7 @@
     }
 
     const textExcerpt = document.body
-      ? String(document.body.innerText || "").replace(/\s+/g, " ").trim().slice(0, 2500)
+      ? String(document.body.innerText || "").replace(/\s+/g, " ").trim().slice(0, IS_TOP ? 2500 : 700)
       : "";
 
     return {
@@ -392,6 +426,57 @@
       captcha_detected: captchaDetected,
       elements,
       visible_text: textExcerpt,
+    };
+  }
+
+  async function takeSnapshotAllFrames(snapshotId) {
+    const topSnap = takeSnapshotLocal(snapshotId);
+    frameRouteMap.clear();
+    const mergedElements = [];
+    for (const el of topSnap.elements) {
+      mergedElements.push(el);
+      frameRouteMap.set(el.id, { frameId: 0, localId: el.id });
+    }
+    let captchaDetected = Boolean(topSnap.captcha_detected);
+    let nextId = mergedElements.length + 1;
+    const subTexts = [];
+
+    if (IS_TOP && bgPort) {
+      const subframes = await querySubframes({ cmd: "snapshot", snapshotId });
+      for (const sf of subframes) {
+        const payload = sf && sf.payload;
+        if (!payload) continue;
+        if (payload.captcha_detected) captchaDetected = true;
+        if (Array.isArray(payload.elements)) {
+          for (const subEl of payload.elements) {
+            if (mergedElements.length >= 95) break;
+            const globalId = nextId++;
+            frameRouteMap.set(globalId, {
+              frameId: sf.frameId,
+              localId: Number(subEl.id),
+            });
+            const copy = Object.assign({}, subEl, { id: globalId });
+            mergedElements.push(copy);
+          }
+        }
+        if (payload.visible_text && subTexts.length < 2) {
+          subTexts.push(String(payload.visible_text).slice(0, 350));
+        }
+      }
+    }
+
+    let combinedText = topSnap.visible_text || "";
+    if (subTexts.length > 0 && combinedText.length < 2200) {
+      combinedText = (combinedText + " " + subTexts.join(" ")).trim().slice(0, 2500);
+    }
+
+    return {
+      snapshot_id: snapshotId,
+      url: topSnap.url,
+      title: topSnap.title,
+      captcha_detected: captchaDetected,
+      elements: mergedElements,
+      visible_text: combinedText,
     };
   }
 
@@ -632,11 +717,11 @@
     return { ok: true };
   }
 
-  function handleCommand(msg) {
+  function handleLocalCommand(msg) {
     const cmd = msg.cmd;
     switch (cmd) {
       case "snapshot":
-        return takeSnapshot(Number(msg.snapshotId || Date.now()));
+        return takeSnapshotLocal(Number(msg.snapshotId || Date.now()));
       case "fingerprint":
         return captureFingerprint();
       case "wait_stable":
@@ -907,8 +992,131 @@
     }
   }
 
+  function querySubframes(command) {
+    if (!IS_TOP || !bgPort) return Promise.resolve([]);
+    const relayId = "r_" + (++relayCounter) + "_" + Date.now();
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        pendingRelays.delete(relayId);
+        resolve([]);
+      }, 650);
+      pendingRelays.set(relayId, (resMsg) => {
+        clearTimeout(timer);
+        resolve(Array.isArray(resMsg && resMsg.frames) ? resMsg.frames : []);
+      });
+      try {
+        bgPort.postMessage({ type: "query_subframes", relayId, command });
+      } catch (_) {
+        clearTimeout(timer);
+        pendingRelays.delete(relayId);
+        resolve([]);
+      }
+    });
+  }
+
+  function relayToFrame(targetFrameId, command) {
+    if (!IS_TOP || !bgPort) return Promise.resolve({ status: "NOT_FOUND" });
+    const relayId = "f_" + (++relayCounter) + "_" + Date.now();
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        pendingRelays.delete(relayId);
+        resolve({ status: "NOT_FOUND" });
+      }, 2800);
+      pendingRelays.set(relayId, (resMsg) => {
+        clearTimeout(timer);
+        resolve((resMsg && resMsg.payload) || { status: "NOT_FOUND" });
+      });
+      try {
+        bgPort.postMessage({
+          type: "relay_to_frame",
+          relayId,
+          targetFrameId,
+          command,
+        });
+      } catch (_) {
+        clearTimeout(timer);
+        pendingRelays.delete(relayId);
+        resolve({ status: "NOT_FOUND" });
+      }
+    });
+  }
+
+  async function handleCommand(msg) {
+    const cmd = msg.cmd;
+    if (cmd === "snapshot") {
+      return takeSnapshotAllFrames(Number(msg.snapshotId || Date.now()));
+    }
+    if (
+      IS_TOP &&
+      (cmd === "click" || cmd === "type" || cmd === "select" || cmd === "input_length")
+    ) {
+      const route = frameRouteMap.get(Number(msg.targetId));
+      if (route && route.frameId > 0) {
+        const forwarded = Object.assign({}, msg, { targetId: route.localId });
+        return relayToFrame(route.frameId, forwarded);
+      }
+    }
+    const localRes = await handleLocalCommand(msg);
+    if (IS_TOP && cmd === "dismiss_overlays" && localRes && !localRes.dismissed) {
+      const subRes = await querySubframes({ cmd: "dismiss_overlays" });
+      for (const sf of subRes) {
+        if (sf && sf.payload && sf.payload.dismissed) {
+          return sf.payload;
+        }
+      }
+    }
+    return localRes;
+  }
+
+  function connectBackgroundRelay() {
+    try {
+      bgPort = browser.runtime.connect({ name: "pippip-frame" });
+      bgPort.onMessage.addListener((msg) => {
+        if (!msg || typeof msg !== "object") return;
+        if (msg.type === "frame_request") {
+          Promise.resolve()
+            .then(() => handleLocalCommand(msg.command || {}))
+            .then((payload) => {
+              try {
+                bgPort.postMessage({
+                  type: "frame_response",
+                  subReqId: msg.subReqId,
+                  payload,
+                });
+              } catch (_) {}
+            })
+            .catch((e) => {
+              try {
+                bgPort.postMessage({
+                  type: "frame_response",
+                  subReqId: msg.subReqId,
+                  payload: { error: String(e) },
+                });
+              } catch (_) {}
+            });
+        } else if (
+          (msg.type === "subframes_result" || msg.type === "frame_relay_result") &&
+          msg.relayId
+        ) {
+          const resolver = pendingRelays.get(msg.relayId);
+          if (resolver) {
+            pendingRelays.delete(msg.relayId);
+            resolver(msg);
+          }
+        }
+      });
+      bgPort.onDisconnect.addListener(() => {
+        bgPort = null;
+        setTimeout(connectBackgroundRelay, 1000);
+      });
+    } catch (_) {
+      bgPort = null;
+    }
+  }
+
   let port = null;
-  function connect() {
+  function connectNativeTopOnly() {
+    if (!IS_TOP) return;
     try {
       port = browser.runtime.connectNative(NATIVE_APP);
       port.onMessage.addListener((msg) => {
@@ -928,12 +1136,13 @@
       });
       port.onDisconnect.addListener(() => {
         port = null;
-        setTimeout(connect, 800);
+        setTimeout(connectNativeTopOnly, 800);
       });
     } catch (_) {
-      setTimeout(connect, 1200);
+      setTimeout(connectNativeTopOnly, 1200);
     }
   }
 
-  connect();
+  connectBackgroundRelay();
+  connectNativeTopOnly();
 })();

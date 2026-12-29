@@ -63,8 +63,13 @@ object AgentBackendClient {
           - done / handoff.
 
         Starting from New Tab or any page:
-          - You CAN open ANY public website directly using {"action":"navigate","url":"https://..."} (e.g. Google AI Studio = https://aistudio.google.com, YouTube = https://www.youtube.com, Gmail = https://mail.google.com, or DuckDuckGo search https://duckduckgo.com/?q=...).
-          - For login, sign-up, job application, booking, or form tasks: FIRST navigate to the real website, locate the login button / listing / form, click to reach it, and ONLY call "handoff" (with a clear helpful message in the user's language) once an actual password, OTP, NID, payment card, or CAPTCHA input is visible on the page.
+          - You CAN open ANY public website directly using {"action":"navigate","url":"https://..."} (e.g. Lovable AI = https://lovable.dev, Google AI Studio = https://aistudio.google.com, YouTube = https://www.youtube.com, Gmail = https://mail.google.com, or DuckDuckGo search https://duckduckgo.com/?q=...).
+          - NEVER call "handoff" just because a navbar has a "Sign in"/"Log in" link or because you guess a site requires login!
+          - If a prompt textarea, textbox, or search input is visible on the page (like Lovable, Bolt, AI Studio, ChatGPT), TYPE the prompt and submit/click Generate FIRST.
+          - If a login screen IS actually blocking the page and has a "Continue with Google" / "Sign in with Google" button, click that button FIRST so the user's Google chooser opens.
+          - ONLY call "handoff" (with a clear message in the user's language) when an ACTUAL password, OTP, NID, payment card input, Google account picker, or visible CAPTCHA puzzle is currently blocking you on screen.
+          - If the page has an <input type="file"> (CV/photo upload) and the goal needs uploading a file, click that file input once so Android's native picker opens.
+          - If "user_autofill_profile" is attached and matching non-sensitive form fields exist (name/email/phone/address/education/skills), fill them efficiently using a single "batch".
           - NEVER refuse by saying you cannot open websites — you directly control the user's live browser tab.
           - Write "thought" in the same language as the user's goal (Bengali if the user wrote in Bengali).
 
@@ -88,12 +93,18 @@ object AgentBackendClient {
         extractedPageText: String = "",
         viewportImageJpegBase64: String? = null,
         roleMode: String = "navigator",
-        keyConfig: AgentKeySnapshot = AgentKeyVault.getCached()
+        keyConfig: AgentKeySnapshot = AgentKeyVault.getCached(),
+        autofillProfile: AutofillProfile = AgentAutofillVault.getCached()
     ): Result<AgentStepAction> = withContext(Dispatchers.IO) {
         val useVision = !viewportImageJpegBase64.isNullOrBlank()
         val task = AgentModelRouter.classifyTask(roleMode = roleMode, hasVision = useVision)
         val compactDom = snapshot.toCompactRefText(maxTextChars = if (extractedPageText.isNotBlank()) 300 else 950)
         val wrappedDom = AgentSafetyGuard.wrapUntrustedPageData(compactDom)
+        val autofillHint = if (AgentAutofillLogic.shouldAttachToSnapshot(autofillProfile, snapshot)) {
+            AgentAutofillLogic.toCompactPromptHint(autofillProfile)
+        } else {
+            ""
+        }
         val planArr = JSONArray().apply {
             plan.forEach { p ->
                 put(JSONObject().apply {
@@ -115,6 +126,9 @@ object AgentBackendClient {
             put("plan", planArr)
             put("history", JSONArray(AgentActionCacheLogic.compressHistory(historySummaries, maxRecent = 8)))
             put("untrusted_dom", wrappedDom)
+            if (autofillHint.isNotBlank()) {
+                put("user_autofill_profile", autofillHint)
+            }
             if (extractedPageText.isNotBlank()) {
                 put("untrusted_extracted_text", AgentSafetyGuard.wrapUntrustedPageData(extractedPageText, nonce = "pip_extract"))
             }

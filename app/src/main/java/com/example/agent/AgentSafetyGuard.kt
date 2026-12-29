@@ -29,7 +29,7 @@ object AgentSafetyGuard {
     )
 
     private val SEND_ACTION_REGEX = Regex(
-        pattern = "(\\b(send|send\\s+message|send\\s+email|submit\\s+form|final\\s+submit|post\\s+comment|publish|reply|tweet|send\\s+now)\\b|পাঠান|সাবমিট|জমা\\s*দিন|আবেদন\\s*জমা|নিশ্চিত\\s*করুন|পোস্ট\\s*করুন)",
+        pattern = "(\\b(send\\s+message|send\\s+email|submit\\s+form|submit\\s+application|final\\s+submit|apply\\s+now|post\\s+comment|publish|reply|tweet|send\\s+now)\\b|টাকা\\s*পাঠান|আবেদন\\s*জমা|জমা\\s*দিন|পোস্ট\\s*করুন)",
         option = RegexOption.IGNORE_CASE
     )
 

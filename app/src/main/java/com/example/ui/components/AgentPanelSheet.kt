@@ -53,6 +53,7 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Badge
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DocumentScanner
@@ -63,6 +64,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PanTool
+import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Stop
@@ -147,6 +149,8 @@ fun AgentPanelOverlay(
     isRunning: Boolean,
     currentStep: Int,
     captchaHandover: Boolean,
+    handoverReason: String = "",
+    handoverReadyToResume: Boolean = false,
     pendingApproval: PendingAgentApproval?,
     planSteps: List<AgentPlanStep> = emptyList(),
     resumableCheckpoint: AgentTaskCheckpoint? = null,
@@ -166,6 +170,7 @@ fun AgentPanelOverlay(
     onQuickReadPage: () -> Unit = {},
     onQuickScroll: (String) -> Unit,
     onOpenKeys: () -> Unit = {},
+    onOpenAutofill: () -> Unit = {},
     onClose: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -196,10 +201,11 @@ fun AgentPanelOverlay(
         }
     }
 
-    // Automatically resurface from minimized if a safety approval or CAPTCHA requires user action
+    // Minimize on human handover so the user can see the webpage clearly, and resurface for approval cards
     LaunchedEffect(captchaHandover, pendingApproval) {
-        if ((captchaHandover || pendingApproval != null) && detent == AgentSheetDetent.MINIMIZED) {
-            detent = AgentSheetDetent.COMPACT
+        when {
+            pendingApproval != null && detent == AgentSheetDetent.MINIMIZED -> detent = AgentSheetDetent.COMPACT
+            captchaHandover -> detent = AgentSheetDetent.MINIMIZED
         }
     }
 
@@ -432,6 +438,17 @@ fun AgentPanelOverlay(
                         }
                     } else if (detent != AgentSheetDetent.MINIMIZED) {
                         IconButton(
+                            onClick = onOpenAutofill,
+                            modifier = Modifier.testTag("agent_autofill_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Badge,
+                                contentDescription = "Autofill profile vault",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                        IconButton(
                             onClick = onOpenKeys,
                             modifier = Modifier.testTag("agent_keys_button")
                         ) {
@@ -439,6 +456,21 @@ fun AgentPanelOverlay(
                                 imageVector = Icons.Default.Key,
                                 contentDescription = "Configure AI provider keys",
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                    }
+
+                    // Shrink straight to Floating PiP Mini Pill while active or in handover
+                    if (isRunning || captchaHandover) {
+                        IconButton(
+                            onClick = onClose,
+                            modifier = Modifier.testTag("agent_pip_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.PictureInPictureAlt,
+                                contentDescription = "Float as mini pill",
+                                tint = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(19.dp)
                             )
                         }
@@ -558,6 +590,12 @@ fun AgentPanelOverlay(
                                     voiceNotice = null
                                 },
                                 testTag = "agent_voice_lang_chip"
+                            )
+                            CompactToolPill(
+                                label = "Profile",
+                                icon = Icons.Default.Badge,
+                                onClick = onOpenAutofill,
+                                testTag = "agent_autofill_chip"
                             )
                             CompactToolPill(
                                 label = if (detent == AgentSheetDetent.EXPANDED) "Compact" else "Tall",
@@ -737,46 +775,6 @@ fun AgentPanelOverlay(
                             }
                         }
 
-                        // CAPTCHA Hand-over banner
-                        if (captchaHandover) {
-                            Card(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 6.dp)
-                                    .testTag("agent_captcha_banner"),
-                                colors = CardDefaults.cardColors(containerColor = WarningAmber.copy(alpha = 0.14f)),
-                                border = BorderStroke(1.dp, WarningAmber)
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(10.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Icon(Icons.Default.PanTool, contentDescription = null, tint = WarningAmber, modifier = Modifier.size(16.dp))
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text(
-                                            text = "CAPTCHA detected — handed over to you",
-                                            style = MaterialTheme.typography.titleSmall,
-                                            color = WarningAmber
-                                        )
-                                    }
-                                    Text(
-                                        text = "Solve the verification challenge on the page, then tap Resume.",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        Button(onClick = onResumeAfterCaptcha, modifier = Modifier.testTag("agent_captcha_resume")) {
-                                            Text("Resume")
-                                        }
-                                        OutlinedButton(onClick = onStop) {
-                                            Text("Stop")
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
                         // Approval Card before pay / send / delete
                         if (pendingApproval != null) {
                             Card(
@@ -893,6 +891,71 @@ fun AgentPanelOverlay(
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+
+                // Always-visible floating Hand Back strip during human handover (even when minimized!)
+                if (captchaHandover) {
+                    val accent = if (handoverReadyToResume) SafeGreen else WarningAmber
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = accent.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, accent.copy(alpha = 0.8f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                            .testTag("agent_handback_bar")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (handoverReadyToResume) Icons.Default.CheckCircle else Icons.Default.PanTool,
+                                contentDescription = null,
+                                tint = accent,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (handoverReadyToResume) {
+                                        "কাজ সম্পন্ন মনে হচ্ছে — Hand Back দিন"
+                                    } else {
+                                        "আপনার পালা • পেজে কাজ শেষ হলে Hand Back"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = accent,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (handoverReason.isNotBlank()) {
+                                    Text(
+                                        text = handoverReason,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            Button(
+                                onClick = onResumeAfterCaptcha,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = accent,
+                                    contentColor = Color.Black
+                                ),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier.testTag("agent_captcha_resume")
+                            ) {
+                                Text(
+                                    text = "Hand Back",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold)
+                                )
                             }
                         }
                     }

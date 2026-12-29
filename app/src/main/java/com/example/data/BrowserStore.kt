@@ -56,7 +56,8 @@ class BrowserStore(private val context: Context) {
                 mascotAnimationMode = runCatching {
                     MascotAnimationMode.valueOf(o.optString("mascotAnimationMode", "ON"))
                 }.getOrDefault(MascotAnimationMode.ON),
-                blockPopups = o.optBoolean("blockPopups", true)
+                blockPopups = o.optBoolean("blockPopups", true),
+                autoResumeAfterHandover = o.optBoolean("autoResumeAfterHandover", false)
             )
         }.getOrDefault(BrowserSettings())
     }
@@ -81,6 +82,7 @@ class BrowserStore(private val context: Context) {
             put("pinExtensionsButton", settings.pinExtensionsButton)
             put("mascotAnimationMode", settings.mascotAnimationMode.name)
             put("blockPopups", settings.blockPopups)
+            put("autoResumeAfterHandover", settings.autoResumeAfterHandover)
         }
         context.browserDataStore.edit { it[Keys.SETTINGS] = o.toString() }
     }

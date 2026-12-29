@@ -83,14 +83,22 @@ object AgentResearchLogic {
         "register", "create account", "apply", "job application", "fill ", "type ",
         "select ", "submit", "buy ", "add to cart", "checkout", "book ", "order ",
         "download ", "open ", "go to ", "visit ", "navigate", "go back", "reload",
+        "prompt", "build website", "create website", "create app", "generate app",
         // Bengali interactive / live-browser action triggers
-        "ক্লিক", "ট্যাপ", "স্ক্রল", "লগইন", "লগ ইন", "সাইন ইন", "সাইন আপ", "রেজিস্টার",
+        "ক্লিক", "ট্যাপ", "স্ক্রল", "লগইন", "লগ ইন", "লগিন", "সাইন ইন", "সাইন আপ", "রেজিস্টার",
         "আবেদন", "এপ্লাই", "চাকরির আবেদন", "ফর্ম", "লিখো", "ডাউনলোড", "সাবমিট",
+        "প্রম্পট", "বানিয়ে", "বানিয়ে", "বানাও", "তৈরি করে", "ওয়েবসাইট বানাও", "ওয়েবসাইট বানাও",
         "খোলো", "খুলুন", "খুলে দাও", "যাও", "অ্যাকাউন্ট", "কিনে", "অর্ডার", "বুক ", "করে দাও"
     )
 
     private val QUICK_START_SITES = listOf(
+        listOf("lovable ai", "lovable.dev", "lovable", "লাভেবল") to "https://lovable.dev",
         listOf("google ai studio", "ai studio", "গুগল এআই স্টুডিও", "এআই স্টুডিও") to "https://aistudio.google.com",
+        listOf("bolt.new", "bolt new") to "https://bolt.new",
+        listOf("v0.dev", "vercel v0") to "https://v0.dev",
+        listOf("chatgpt", "চ্যাটজিপিটি") to "https://chatgpt.com",
+        listOf("claude.ai", "claude ai") to "https://claude.ai",
+        listOf("replit") to "https://replit.com",
         listOf("youtube", "ইউটিউব") to "https://www.youtube.com",
         listOf("gmail", "জিমেইল") to "https://mail.google.com",
         listOf("github", "গিটহাব") to "https://github.com",

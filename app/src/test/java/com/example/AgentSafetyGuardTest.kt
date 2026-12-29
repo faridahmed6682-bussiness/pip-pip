@@ -59,6 +59,8 @@ class AgentSafetyGuardTest {
         assertEquals(AgentSafetyGuard.RiskCategory.DELETE, delete?.category)
 
         assertNull(AgentSafetyGuard.evaluateApprovalRequirement("click", "Read article"))
+        assertNull(AgentSafetyGuard.evaluateApprovalRequirement("click", "Submit"))
+        assertNull(AgentSafetyGuard.evaluateApprovalRequirement("click", "Send prompt"))
         assertNull(AgentSafetyGuard.evaluateApprovalRequirement("scroll", "Pay Now"))
     }
 
