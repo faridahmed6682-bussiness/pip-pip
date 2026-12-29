@@ -120,11 +120,15 @@ fun TaskManagerScreen(
                 add(
                     TaskRow(
                         key = "tab:${tab.id}",
-                        title = "Tab: ${tab.title.ifBlank { tab.url }}",
-                        memoryKb = tab.estimatedMemoryKb.toLong() + (tab.blockedCount * 120L),
-                        cpu = if (tab.isLoading) "1.4" else "0.0",
-                        network = tab.connectedDomains.size.toString(),
-                        processId = tab.processId,
+                        title = if (tab.isHibernated) {
+                            "Tab (Sleeping): ${tab.title.ifBlank { tab.url }}"
+                        } else {
+                            "Tab: ${tab.title.ifBlank { tab.url }}"
+                        },
+                        memoryKb = if (tab.isHibernated) 2_400L else tab.estimatedMemoryKb.toLong() + (tab.blockedCount * 120L),
+                        cpu = if (tab.isHibernated) "0.0" else if (tab.isLoading) "1.4" else "0.0",
+                        network = if (tab.isHibernated) "0" else tab.connectedDomains.size.toString(),
+                        processId = if (tab.isHibernated) 0 else tab.processId,
                         kind = "tab",
                         terminable = true
                     )

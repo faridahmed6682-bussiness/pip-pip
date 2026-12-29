@@ -111,6 +111,8 @@ fun GeckoBrowserHost(
     tab: BrowserTab,
     settings: BrowserSettings,
     existingSession: GeckoSession?,
+    savedSessionState: GeckoSession.SessionState? = null,
+    onSessionStateChanged: (String, GeckoSession.SessionState) -> Unit = { _, _ -> },
     onRegisterSession: (String, GeckoSession) -> Unit,
     onReplaceSession: (String, GeckoSession) -> Unit,
     onOpenPopupSession: (isIncognito: Boolean) -> GeckoSession,
@@ -292,6 +294,13 @@ fun GeckoBrowserHost(
                     null,
                     null
                 )
+            }
+
+            override fun onSessionStateChange(
+                session: GeckoSession,
+                sessionState: GeckoSession.SessionState
+            ) {
+                onSessionStateChanged(tab.id, sessionState)
             }
         }
 
@@ -677,7 +686,12 @@ fun GeckoBrowserHost(
         }
 
         if (isNew && !InternalUrls.isInternal(tab.url)) {
-            session.loadUri(tab.url)
+            if (savedSessionState != null) {
+                runCatching { session.restoreState(savedSessionState) }
+                    .onFailure { session.loadUri(tab.url) }
+            } else {
+                session.loadUri(tab.url)
+            }
         }
     }
 
@@ -1016,6 +1030,7 @@ private fun describeWebError(code: Int): String = when (code) {
     WebRequestError.ERROR_NET_TIMEOUT -> "The connection timed out."
     WebRequestError.ERROR_SECURITY_SSL,
     WebRequestError.ERROR_SECURITY_BAD_CERT -> "Blocked due to an untrusted SSL certificate."
+    WebRequestError.ERROR_HTTPS_ONLY -> "Blocked insecure HTTP connection (HTTPS-Only mode is enabled in Settings)."
     WebRequestError.ERROR_SAFEBROWSING_MALWARE_URI,
     WebRequestError.ERROR_SAFEBROWSING_PHISHING_URI -> "Blocked by Safe Browsing for your protection."
     else -> "Unable to open this page right now (code $code)."

@@ -2,11 +2,15 @@ package com.example.engine
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.os.Handler
+import android.os.Looper
 import android.util.Base64
 import android.util.Log
 import com.example.data.BrowserSettings
+import com.example.data.DohMode
 import com.example.data.FilteringMode
 import com.example.data.ThemeMode
+import com.example.data.WebRtcPolicy
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -14,6 +18,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.mozilla.geckoview.ContentBlocking
+import org.mozilla.geckoview.GeckoPreferenceController
 import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoRuntimeSettings
@@ -54,11 +59,15 @@ object GeckoEngine {
         runtime?.let { return it }
         synchronized(this) {
             runtime?.let { return it }
+            val resolvedDohUri = BrowserCompatPolicy.normalizeDohUri(initialSettings.dohUri)
             val runtimeSettings = GeckoRuntimeSettings.Builder()
                 .contentBlocking(buildContentBlocking(initialSettings))
                 .javaScriptEnabled(initialSettings.javaScriptEnabled)
                 .preferredColorScheme(toGeckoColorScheme(initialSettings.themeMode))
                 .globalPrivacyControlEnabled(initialSettings.doNotTrack)
+                .allowInsecureConnections(BrowserCompatPolicy.toGeckoAllowInsecureConnections(initialSettings.httpsOnly))
+                .trustedRecursiveResolverMode(BrowserCompatPolicy.toGeckoTrrMode(initialSettings.dohMode))
+                .trustedRecursiveResolverUri(resolvedDohUri)
                 .doubleTapZoomingEnabled(true)
                 .loginAutofillEnabled(true)
                 .lowMemoryDetection(true)
@@ -68,6 +77,7 @@ object GeckoEngine {
                 .build()
             val created = GeckoRuntime.create(context.applicationContext, runtimeSettings)
             runtime = created
+            applyWebRtcPolicy(initialSettings.webRtcPolicy)
             installBridgeExtension(created)
             return created
         }
@@ -105,6 +115,16 @@ object GeckoEngine {
             rt.settings.javaScriptEnabled = settings.javaScriptEnabled
             rt.settings.setPreferredColorScheme(toGeckoColorScheme(settings.themeMode))
             rt.settings.setGlobalPrivacyControl(settings.doNotTrack)
+            rt.settings.setAllowInsecureConnections(
+                BrowserCompatPolicy.toGeckoAllowInsecureConnections(settings.httpsOnly)
+            )
+            rt.settings.setTrustedRecursiveResolverMode(
+                BrowserCompatPolicy.toGeckoTrrMode(settings.dohMode)
+            )
+            rt.settings.setTrustedRecursiveResolverUri(
+                BrowserCompatPolicy.normalizeDohUri(settings.dohUri)
+            )
+            rt.settings.setDohAutoselectEnabled(settings.dohMode == DohMode.AUTO_FIRST)
             val cb = rt.settings.contentBlocking
             when (settings.filteringMode) {
                 FilteringMode.OFF -> {
@@ -141,6 +161,57 @@ object GeckoEngine {
         }.onFailure {
             Log.w(TAG, "Could not update runtime settings", it)
         }
+        applyWebRtcPolicy(settings.webRtcPolicy)
+    }
+
+    /**
+     * Applies real Gecko `media.peerconnection.ice.*` WebRTC IP-leak protection preferences
+     * via GeckoPreferenceController on the main handler thread.
+     */
+    fun applyWebRtcPolicy(policy: WebRtcPolicy) {
+        if (runtime == null) return
+        val prefs = BrowserCompatPolicy.webRtcPrefsForPolicy(policy)
+        val applyBlock = {
+            runCatching {
+                val updates = listOf(
+                    GeckoPreferenceController.SetGeckoPreference.setBoolPref(
+                        "media.peerconnection.ice.proxy_only_if_behind_proxy",
+                        prefs.proxyOnlyIfBehindProxy,
+                        GeckoPreferenceController.PREF_BRANCH_USER
+                    ),
+                    GeckoPreferenceController.SetGeckoPreference.setBoolPref(
+                        "media.peerconnection.ice.no_host",
+                        prefs.noHost,
+                        GeckoPreferenceController.PREF_BRANCH_USER
+                    ),
+                    GeckoPreferenceController.SetGeckoPreference.setBoolPref(
+                        "media.peerconnection.ice.default_address_only",
+                        prefs.defaultAddressOnly,
+                        GeckoPreferenceController.PREF_BRANCH_USER
+                    )
+                )
+                GeckoPreferenceController.setGeckoPrefs(updates)
+            }.onFailure {
+                Log.w(TAG, "Could not apply WebRTC ICE prefs", it)
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            applyBlock()
+        } else {
+            Handler(Looper.getMainLooper()).post { applyBlock() }
+        }
+    }
+
+    /**
+     * Flushes session state and closes a background GeckoSession to free renderer RAM on
+     * memory-constrained (e.g., 4 GB) devices. Caller should keep saved SessionState to restore later.
+     */
+    fun hibernateSession(session: GeckoSession) {
+        runCatching {
+            session.setActive(false)
+            session.flushSessionState()
+        }
+        detachSession(session)
     }
 
     fun applySiteTrackingProtection(

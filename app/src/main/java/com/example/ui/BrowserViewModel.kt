@@ -14,6 +14,7 @@ import com.example.data.BrowserTab
 import com.example.data.CompanionLogic
 import com.example.data.ConsoleLogEntry
 import com.example.data.DefaultData
+import com.example.data.DohMode
 import com.example.data.DownloadRecord
 import com.example.data.FilteringMode
 import com.example.data.HistoryItem
@@ -53,6 +54,7 @@ import com.example.agent.DomActionStatus
 import com.example.agent.PageDomSnapshot
 import com.example.agent.ReadablePageContent
 import com.example.agent.ResearchSource
+import com.example.engine.BrowserCompatPolicy
 import com.example.engine.ContentBlocker
 import com.example.engine.ExtensionInstaller
 import com.example.engine.GeckoEngine
@@ -193,6 +195,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     val uiState: StateFlow<BrowserUiState> = _uiState.asStateFlow()
 
     private val sessions = mutableMapOf<String, GeckoSession>()
+    private val savedSessionStates = mutableMapOf<String, GeckoSession.SessionState>()
 
     init {
         viewModelScope.launch {
@@ -243,11 +246,60 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun registerSession(tabId: String, session: GeckoSession) {
         sessions[tabId] = session
+        _uiState.update { state ->
+            state.copy(
+                tabs = state.tabs.map {
+                    if (it.id == tabId && it.isHibernated) it.copy(isHibernated = false, lastActiveAt = System.currentTimeMillis()) else it
+                }
+            )
+        }
     }
 
     fun replaceSession(tabId: String, fresh: GeckoSession) {
         sessions.remove(tabId)?.let { GeckoEngine.detachSession(it) }
         sessions[tabId] = fresh
+    }
+
+    fun saveSessionState(tabId: String, sessionState: GeckoSession.SessionState) {
+        savedSessionStates[tabId] = sessionState
+    }
+
+    fun getSavedSessionState(tabId: String): GeckoSession.SessionState? = savedSessionStates[tabId]
+
+    /**
+     * Hibernates least-recently-used background tab sessions under Android memory pressure
+     * so 4 GB RAM devices keep the foreground tab responsive without process kills.
+     */
+    fun onTrimMemory(trimLevel: Int) {
+        val state = _uiState.value
+        val toHibernate = BrowserCompatPolicy.selectTabsToHibernate(
+            tabs = state.tabs,
+            activeTabId = state.activeTabId,
+            trimLevel = trimLevel,
+            sessionTabIds = sessions.keys.toSet()
+        )
+        if (toHibernate.isEmpty()) return
+
+        val hibernatedIds = mutableSetOf<String>()
+        toHibernate.forEach { tabId ->
+            sessions.remove(tabId)?.let { session ->
+                GeckoEngine.hibernateSession(session)
+                hibernatedIds.add(tabId)
+            }
+        }
+        if (hibernatedIds.isEmpty()) return
+
+        _uiState.update { current ->
+            current.copy(
+                tabs = current.tabs.map { tab ->
+                    if (tab.id in hibernatedIds) {
+                        tab.copy(isHibernated = true, isLoading = false, progress = 0)
+                    } else {
+                        tab
+                    }
+                }
+            )
+        }
     }
 
     fun openPopupSession(isIncognito: Boolean): GeckoSession {
@@ -371,9 +423,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun selectTab(tabId: String) {
+        val now = System.currentTimeMillis()
         _uiState.update { state ->
             val target = state.tabs.firstOrNull { it.id == tabId } ?: return@update state
             state.copy(
+                tabs = state.tabs.map {
+                    if (it.id == tabId) it.copy(isHibernated = false, lastActiveAt = now) else it
+                },
                 activeTabId = tabId,
                 showTabSwitcher = false,
                 showShieldPopup = false,
@@ -388,6 +444,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val state = _uiState.value
         val closingTab = state.tabs.firstOrNull { it.id == tabId }
         sessions.remove(tabId)?.let { GeckoEngine.detachSession(it) }
+        savedSessionStates.remove(tabId)
         val updatedClosed = if (closingTab != null && !closingTab.isIncognito && !InternalUrls.isInternal(closingTab.url)) {
             (listOf(closingTab.copy(isLoading = false, progress = 0)) + state.recentlyClosedTabs).take(12)
         } else {
@@ -439,6 +496,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
         toClose.forEach { t ->
             sessions.remove(t.id)?.let { GeckoEngine.detachSession(it) }
+            savedSessionStates.remove(t.id)
         }
         val remaining = state.tabs.filterNot { it.isIncognito == incognitoOnly }
         if (remaining.isEmpty()) {
@@ -649,7 +707,22 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun setWebRtcPolicy(policy: WebRtcPolicy) {
         updateSettings { it.copy(webRtcPolicy = policy) }
-        showMessage("WebRTC / tracking policy: ${policy.label}")
+        showMessage("WebRTC ICE policy applied: ${policy.label}")
+    }
+
+    fun setDohMode(mode: DohMode) {
+        updateSettings { it.copy(dohMode = mode) }
+        showMessage("DNS-over-HTTPS: ${mode.label}")
+    }
+
+    fun setDohUri(rawUri: String) {
+        val trimmed = rawUri.trim()
+        if (!BrowserCompatPolicy.isValidDohUri(trimmed)) {
+            showMessage("DoH server URL must start with https://")
+            return
+        }
+        updateSettings { it.copy(dohUri = trimmed) }
+        showMessage("Updated DNS-over-HTTPS resolver")
     }
 
     fun setFilteringMode(mode: FilteringMode) {
@@ -3626,6 +3699,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         activeBgSessions.clear()
         sessions.values.forEach { GeckoEngine.detachSession(it) }
         sessions.clear()
+        savedSessionStates.clear()
         super.onCleared()
     }
 }

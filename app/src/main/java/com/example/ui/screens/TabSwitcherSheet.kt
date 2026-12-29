@@ -199,6 +199,20 @@ fun TabSwitcherScreen(
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
+                                        if (tab.isHibernated) {
+                                            Text(
+                                                text = "Sleeping · RAM saved",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.secondary
+                                            )
+                                        }
+                                        if (tab.isHibernated) {
+                                            Text(
+                                                text = "Sleeping · RAM saved",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.secondary
+                                            )
+                                        }
                                         if (tab.blockedCount > 0) {
                                             Text(
                                                 text = "${tab.blockedCount} blocked",

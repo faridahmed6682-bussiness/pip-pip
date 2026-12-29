@@ -1,7 +1,12 @@
 package com.example.engine
 
 import com.example.data.BrowserSettings
+import com.example.data.BrowserTab
+import com.example.data.DohMode
+import com.example.data.DohProvider
 import com.example.data.FilteringMode
+import com.example.data.InternalUrls
+import com.example.data.WebRtcPolicy
 import java.net.URI
 
 /**
@@ -173,4 +178,119 @@ object BrowserCompatPolicy {
             .trim('.')
         return if (base.none { it.isLetterOrDigit() }) fallback else base.take(120)
     }
+
+    /**
+     * Maps Pip Pip's HTTPS-Only toggle to GeckoRuntimeSettings.allowInsecureConnections values
+     * (0 = ALLOW_ALL, 2 = HTTPS_ONLY).
+     */
+    fun toGeckoAllowInsecureConnections(httpsOnly: Boolean): Int {
+        return if (httpsOnly) GECKO_HTTPS_ONLY else GECKO_ALLOW_ALL
+    }
+
+    /**
+     * Maps Pip Pip's DoH mode to GeckoRuntimeSettings TRR constants
+     * (0 = TRR_MODE_OFF, 2 = TRR_MODE_FIRST, 3 = TRR_MODE_ONLY).
+     */
+    fun toGeckoTrrMode(dohMode: DohMode): Int = when (dohMode) {
+        DohMode.OFF -> GECKO_TRR_MODE_OFF
+        DohMode.AUTO_FIRST -> GECKO_TRR_MODE_FIRST
+        DohMode.STRICT_ONLY -> GECKO_TRR_MODE_ONLY
+    }
+
+    /**
+     * Validates and normalizes a DNS-over-HTTPS resolver URL. Only https:// URLs with a host are accepted.
+     */
+    fun normalizeDohUri(rawUri: String): String {
+        val trimmed = rawUri.trim()
+        if (trimmed.isEmpty()) return DohProvider.CLOUDFLARE.uri
+        val parsed = runCatching { URI(trimmed) }.getOrNull() ?: return DohProvider.CLOUDFLARE.uri
+        val scheme = parsed.scheme?.lowercase().orEmpty()
+        if (scheme != "https" || parsed.host.isNullOrBlank()) return DohProvider.CLOUDFLARE.uri
+        return trimmed
+    }
+
+    fun isValidDohUri(rawUri: String): Boolean {
+        val trimmed = rawUri.trim()
+        val parsed = runCatching { URI(trimmed) }.getOrNull() ?: return false
+        return parsed.scheme?.equals("https", ignoreCase = true) == true && !parsed.host.isNullOrBlank()
+    }
+
+    data class WebRtcGeckoPrefs(
+        val proxyOnlyIfBehindProxy: Boolean,
+        val noHost: Boolean,
+        val defaultAddressOnly: Boolean
+    )
+
+    /**
+     * Maps WebRtcPolicy to Firefox/GeckoView `media.peerconnection.ice.*` preference values.
+     */
+    fun webRtcPrefsForPolicy(policy: WebRtcPolicy): WebRtcGeckoPrefs = when (policy) {
+        WebRtcPolicy.DISABLE_NON_PROXIED_UDP -> WebRtcGeckoPrefs(
+            proxyOnlyIfBehindProxy = true,
+            noHost = true,
+            defaultAddressOnly = true
+        )
+        WebRtcPolicy.DEFAULT_PUBLIC_INTERFACE_ONLY -> WebRtcGeckoPrefs(
+            proxyOnlyIfBehindProxy = false,
+            noHost = true,
+            defaultAddressOnly = true
+        )
+        WebRtcPolicy.DEFAULT -> WebRtcGeckoPrefs(
+            proxyOnlyIfBehindProxy = false,
+            noHost = false,
+            defaultAddressOnly = false
+        )
+    }
+
+    /**
+     * Computes which background tab IDs should be hibernated under Android `onTrimMemory(level)`.
+     * Never hibernates the active tab, loading tabs, internal chrome:// tabs, or protected tabs.
+     * Targets smooth behavior on 4 GB RAM devices by releasing oldest inactive tabs first.
+     */
+    fun selectTabsToHibernate(
+        tabs: List<BrowserTab>,
+        activeTabId: String,
+        trimLevel: Int,
+        sessionTabIds: Set<String>,
+        protectedTabIds: Set<String> = emptySet()
+    ): List<String> {
+        val maxWarmBackgroundTabs = when {
+            trimLevel >= TRIM_LEVEL_COMPLETE -> 0
+            trimLevel >= TRIM_LEVEL_MODERATE -> 0
+            trimLevel >= TRIM_LEVEL_UI_HIDDEN -> 1
+            trimLevel >= TRIM_LEVEL_RUNNING_CRITICAL -> 0
+            trimLevel >= TRIM_LEVEL_RUNNING_LOW -> 1
+            trimLevel >= TRIM_LEVEL_RUNNING_MODERATE -> 2
+            else -> return emptyList()
+        }
+
+        val candidates = tabs
+            .filter { tab ->
+                tab.id != activeTabId &&
+                    tab.id in sessionTabIds &&
+                    tab.id !in protectedTabIds &&
+                    !tab.isHibernated &&
+                    !tab.isLoading &&
+                    !InternalUrls.isInternal(tab.url) &&
+                    tab.url != "about:blank"
+            }
+            .sortedBy { it.lastActiveAt }
+
+        val excessCount = (candidates.size - maxWarmBackgroundTabs).coerceAtLeast(0)
+        return candidates.take(excessCount).map { it.id }
+    }
+
+    const val GECKO_ALLOW_ALL = 0
+    const val GECKO_HTTPS_ONLY = 2
+    const val GECKO_TRR_MODE_OFF = 0
+    const val GECKO_TRR_MODE_FIRST = 2
+    const val GECKO_TRR_MODE_ONLY = 3
+
+    // Match ComponentCallbacks2 constants without importing Android framework into JVM unit tests
+    private const val TRIM_LEVEL_RUNNING_MODERATE = 5
+    private const val TRIM_LEVEL_RUNNING_LOW = 10
+    private const val TRIM_LEVEL_RUNNING_CRITICAL = 15
+    private const val TRIM_LEVEL_UI_HIDDEN = 20
+    private const val TRIM_LEVEL_MODERATE = 60
+    private const val TRIM_LEVEL_COMPLETE = 80
 }

@@ -130,6 +130,16 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        viewModel.onTrimMemory(level)
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        viewModel.onTrimMemory(level)
+    }
+
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent?.action == Intent.ACTION_VIEW) {
             val data = intent.dataString
@@ -512,6 +522,8 @@ private fun MunsiBrowserApp(
                                 onSetThemeMode = viewModel::setThemeMode,
                                 onSetSearchEngine = viewModel::setSearchEngine,
                                 onSetWebRtcPolicy = viewModel::setWebRtcPolicy,
+                                onSetDohMode = viewModel::setDohMode,
+                                onSetDohUri = viewModel::setDohUri,
                                 onSetEnhancedDarkMode = viewModel::setEnhancedDarkMode,
                                 onSetBottomToolbar = viewModel::setBottomToolbar,
                                 onSetExternalDownloadManager = viewModel::setExternalDownloadManager,
@@ -577,6 +589,8 @@ private fun MunsiBrowserApp(
                                     tab = activeTab,
                                     settings = state.settings,
                                     existingSession = viewModel.getSession(activeTab.id),
+                                    savedSessionState = viewModel.getSavedSessionState(activeTab.id),
+                                    onSessionStateChanged = viewModel::saveSessionState,
                                     onRegisterSession = viewModel::registerSession,
                                     onReplaceSession = viewModel::replaceSession,
                                     onOpenPopupSession = viewModel::openPopupSession,

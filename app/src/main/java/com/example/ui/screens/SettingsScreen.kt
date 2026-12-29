@@ -51,6 +51,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.BrowserSettings
+import com.example.data.DohMode
+import com.example.data.DohProvider
 import com.example.data.InternalUrls
 import com.example.data.MascotAnimationMode
 import com.example.data.SearchEngine
@@ -64,6 +66,8 @@ fun SettingsScreen(
     onSetThemeMode: (ThemeMode) -> Unit,
     onSetSearchEngine: (SearchEngine) -> Unit,
     onSetWebRtcPolicy: (WebRtcPolicy) -> Unit,
+    onSetDohMode: (DohMode) -> Unit = {},
+    onSetDohUri: (String) -> Unit = {},
     onSetEnhancedDarkMode: (Boolean) -> Unit,
     onSetBottomToolbar: (Boolean) -> Unit,
     onSetExternalDownloadManager: (Boolean) -> Unit,
@@ -87,6 +91,7 @@ fun SettingsScreen(
     modifier: Modifier = Modifier
 ) {
     var showWebRtcDialog by remember { mutableStateOf(false) }
+    var showDohDialog by remember { mutableStateOf(false) }
     var showSearchDialog by remember { mutableStateOf(false) }
     var showThemeDialog by remember { mutableStateOf(false) }
     var showMascotDialog by remember { mutableStateOf(false) }
@@ -172,6 +177,20 @@ fun SettingsScreen(
                         tag = "settings_webrtc_policy"
                     )
                     HorizontalDivider()
+                    ClickableSettingRow(
+                        title = "DNS-over-HTTPS (DoH)",
+                        subtitle = "${settings.dohMode.label} — ${DohProvider.entries.firstOrNull { it.uri == settings.dohUri }?.label ?: "Custom"}",
+                        onClick = { showDohDialog = true },
+                        tag = "settings_doh_policy"
+                    )
+                    HorizontalDivider()
+                    ClickableSettingRow(
+                        title = "DNS-over-HTTPS (DoH)",
+                        subtitle = "${settings.dohMode.label} — ${DohProvider.entries.firstOrNull { it.uri == settings.dohUri }?.label ?: "Custom"}",
+                        onClick = { showDohDialog = true },
+                        tag = "settings_doh_policy"
+                    )
+                    HorizontalDivider()
                     ToggleSettingRow(
                         title = "Block third-party cookies",
                         subtitle = "Isolate cross-site cookies with Total Cookie Protection.",
@@ -187,8 +206,8 @@ fun SettingsScreen(
                     )
                     HorizontalDivider()
                     ToggleSettingRow(
-                        title = "HTTPS-Only upgrades",
-                        subtitle = "Defaults typed domains to encrypted HTTPS connections.",
+                        title = "HTTPS-Only mode",
+                        subtitle = "Enforces encrypted HTTPS connections across GeckoView and typed domains.",
                         checked = settings.httpsOnly,
                         onCheckedChange = onSetHttpsOnly
                     )
@@ -367,6 +386,162 @@ fun SettingsScreen(
             },
             confirmButton = {
                 TextButton(onClick = { showWebRtcDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
+    if (showDohDialog) {
+        var customDohInput by remember(settings.dohUri) { mutableStateOf(settings.dohUri) }
+        AlertDialog(
+            onDismissRequest = { showDohDialog = false },
+            icon = { Icon(Icons.Default.Security, contentDescription = null) },
+            title = { Text("DNS-over-HTTPS (DoH)") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    DohMode.entries.forEach { mode ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onSetDohMode(mode) }
+                                .padding(vertical = 4.dp)
+                                .testTag("settings_doh_mode_${mode.name.lowercase()}"),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = settings.dohMode == mode,
+                                onClick = { onSetDohMode(mode) }
+                            )
+                            Column(modifier = Modifier.padding(start = 6.dp)) {
+                                Text(mode.label, style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    mode.description,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                    if (settings.dohMode != DohMode.OFF) {
+                        HorizontalDivider()
+                        Text("Resolver preset", style = MaterialTheme.typography.labelLarge)
+                        DohProvider.entries.forEach { provider ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        customDohInput = provider.uri
+                                        onSetDohUri(provider.uri)
+                                    }
+                                    .padding(vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(
+                                    selected = settings.dohUri == provider.uri,
+                                    onClick = {
+                                        customDohInput = provider.uri
+                                        onSetDohUri(provider.uri)
+                                    }
+                                )
+                                Text(provider.label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(start = 6.dp))
+                            }
+                        }
+                        OutlinedTextField(
+                            value = customDohInput,
+                            onValueChange = { customDohInput = it },
+                            label = { Text("Custom DoH HTTPS URL") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().testTag("settings_doh_uri_input")
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        if (settings.dohMode != DohMode.OFF && customDohInput.trim() != settings.dohUri) {
+                            onSetDohUri(customDohInput)
+                        }
+                        showDohDialog = false
+                    }
+                ) { Text("Done") }
+            }
+        )
+    }
+
+    if (showDohDialog) {
+        var customDohInput by remember(settings.dohUri) { mutableStateOf(settings.dohUri) }
+        AlertDialog(
+            onDismissRequest = { showDohDialog = false },
+            icon = { Icon(Icons.Default.Security, contentDescription = null) },
+            title = { Text("DNS-over-HTTPS (DoH)") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    DohMode.entries.forEach { mode ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onSetDohMode(mode) }
+                                .padding(vertical = 4.dp)
+                                .testTag("settings_doh_mode_${mode.name.lowercase()}"),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = settings.dohMode == mode,
+                                onClick = { onSetDohMode(mode) }
+                            )
+                            Column(modifier = Modifier.padding(start = 6.dp)) {
+                                Text(mode.label, style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    mode.description,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                    if (settings.dohMode != DohMode.OFF) {
+                        HorizontalDivider()
+                        Text("Resolver preset", style = MaterialTheme.typography.labelLarge)
+                        DohProvider.entries.forEach { provider ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        customDohInput = provider.uri
+                                        onSetDohUri(provider.uri)
+                                    }
+                                    .padding(vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(
+                                    selected = settings.dohUri == provider.uri,
+                                    onClick = {
+                                        customDohInput = provider.uri
+                                        onSetDohUri(provider.uri)
+                                    }
+                                )
+                                Text(provider.label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(start = 6.dp))
+                            }
+                        }
+                        OutlinedTextField(
+                            value = customDohInput,
+                            onValueChange = { customDohInput = it },
+                            label = { Text("Custom DoH HTTPS URL") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().testTag("settings_doh_uri_input")
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        if (settings.dohMode != DohMode.OFF && customDohInput.trim() != settings.dohUri) {
+                            onSetDohUri(customDohInput)
+                        }
+                        showDohDialog = false
+                    }
+                ) { Text("Done") }
             }
         )
     }

@@ -35,6 +35,27 @@ enum class WebRtcPolicy(val label: String, val description: String) {
     )
 }
 
+enum class DohMode(val label: String, val description: String) {
+    OFF(
+        "Off (System DNS)",
+        "Uses your mobile network or Wi-Fi DNS resolver."
+    ),
+    AUTO_FIRST(
+        "Automatic (TRR First)",
+        "Encrypts DNS over HTTPS and falls back to system DNS if blocked."
+    ),
+    STRICT_ONLY(
+        "Strict (DoH Only)",
+        "Always requires encrypted DNS-over-HTTPS; never falls back to plain DNS."
+    )
+}
+
+enum class DohProvider(val label: String, val uri: String) {
+    CLOUDFLARE("Cloudflare", "https://mozilla.cloudflare-dns.com/dns-query"),
+    QUAD9("Quad9", "https://dns.quad9.net/dns-query"),
+    ADGUARD("AdGuard DNS", "https://dns.adguard-dns.com/dns-query")
+}
+
 enum class FilteringMode(val level: Int, val label: String, val description: String) {
     OFF(0, "No filtering", "Content blocking is disabled."),
     BASIC(1, "Basic", "Blocks known ad networks and cryptominers."),
@@ -147,7 +168,9 @@ data class BrowserTab(
     val blockedCount: Int = 0,
     val connectedDomains: Set<String> = emptySet(),
     val estimatedMemoryKb: Int = 75252,
-    val processId: Int = (26000..31000).random()
+    val processId: Int = (26000..31000).random(),
+    val isHibernated: Boolean = false,
+    val lastActiveAt: Long = System.currentTimeMillis()
 )
 
 data class BookmarkItem(
@@ -229,7 +252,9 @@ data class BrowserSettings(
     val mascotAnimationMode: MascotAnimationMode = MascotAnimationMode.ON,
     val blockPopups: Boolean = true,
     val autoResumeAfterHandover: Boolean = false,
-    val agentBlockedDomains: Set<String> = emptySet()
+    val agentBlockedDomains: Set<String> = emptySet(),
+    val dohMode: DohMode = DohMode.AUTO_FIRST,
+    val dohUri: String = DohProvider.CLOUDFLARE.uri
 )
 
 data class QuickShortcut(

@@ -67,7 +67,11 @@ class BrowserStore(private val context: Context) {
                 }.getOrDefault(MascotAnimationMode.ON),
                 blockPopups = o.optBoolean("blockPopups", true),
                 autoResumeAfterHandover = o.optBoolean("autoResumeAfterHandover", false),
-                agentBlockedDomains = agentBlockedSet
+                agentBlockedDomains = agentBlockedSet,
+                dohMode = runCatching {
+                    DohMode.valueOf(o.optString("dohMode", DohMode.AUTO_FIRST.name))
+                }.getOrDefault(DohMode.AUTO_FIRST),
+                dohUri = o.optString("dohUri", DohProvider.CLOUDFLARE.uri).ifBlank { DohProvider.CLOUDFLARE.uri }
             )
         }.getOrDefault(BrowserSettings())
     }
@@ -94,6 +98,8 @@ class BrowserStore(private val context: Context) {
             put("blockPopups", settings.blockPopups)
             put("autoResumeAfterHandover", settings.autoResumeAfterHandover)
             put("agentBlockedDomains", JSONArray(settings.agentBlockedDomains.toList()))
+            put("dohMode", settings.dohMode.name)
+            put("dohUri", settings.dohUri)
         }
         context.browserDataStore.edit { it[Keys.SETTINGS] = o.toString() }
     }
