@@ -1,0 +1,412 @@
+package com.example.mcp
+
+import com.example.agent.AgentAutofillLogic
+import org.json.JSONObject
+import java.net.URI
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.text.SimpleDateFormat
+import java.util.Base64
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+
+enum class McpConnectionStatus(val label: String) {
+    OFFLINE("Offline"),
+    CONNECTING("Connecting"),
+    ONLINE("Online"),
+    PAUSED("Paused"),
+    ERROR("Error")
+}
+
+enum class McpToolKind {
+    READ,
+    WRITE
+}
+
+enum class McpActivityStatus(val label: String) {
+    OK("OK"),
+    WAITING_APPROVAL("Waiting approval"),
+    DENIED("Denied"),
+    BLOCKED("Blocked"),
+    ERROR("Error")
+}
+
+data class McpBridgeConfig(
+    val endpointUrl: String = "",
+    val token: String = "",
+    val autoAllowReadTools: Boolean = true,
+    val alwaysAskWriteActions: Boolean = true,
+    val vaultMaskingEnabled: Boolean = true,
+    val allowBackgroundBridge: Boolean = false
+)
+
+data class McpActivityEntry(
+    val id: String = UUID.randomUUID().toString(),
+    val toolName: String,
+    val host: String,
+    val summary: String,
+    val status: McpActivityStatus,
+    val timestampMs: Long = System.currentTimeMillis()
+)
+
+data class PendingMcpApproval(
+    val requestId: String,
+    val toolName: String,
+    val targetHost: String,
+    val description: String,
+    val argsSummary: String = ""
+)
+
+data class NormalizedWsEndpoint(
+    val wsUri: URI,
+    val host: String,
+    val port: Int,
+    val isTls: Boolean,
+    val pathWithQuery: String
+)
+
+data class McpBridgeUiState(
+    val config: McpBridgeConfig = McpBridgeConfig(),
+    val status: McpConnectionStatus = McpConnectionStatus.OFFLINE,
+    val statusDetail: String = "",
+    val activityLog: List<McpActivityEntry> = emptyList(),
+    val pendingApproval: PendingMcpApproval? = null,
+    val showLiveOverlay: Boolean = true
+) {
+    val isActive: Boolean
+        get() = status == McpConnectionStatus.ONLINE ||
+            status == McpConnectionStatus.PAUSED ||
+            status == McpConnectionStatus.CONNECTING ||
+            pendingApproval != null
+}
+
+/**
+ * Pure Kotlin helpers for the Pip Pip Remote MCP Bridge (zero Android dependencies
+ * so JVM unit tests run directly).
+ */
+object McpBridgeLogic {
+
+    const val MAX_LOG_ENTRIES = 50
+    private const val WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    private val secureRandom = SecureRandom()
+
+    private val READ_TOOLS = setOf(
+        "read_page",
+        "snapshot",
+        "extract_tables",
+        "get_active_tab",
+        "list_tabs",
+        "ping"
+    )
+
+    fun generateSecureToken(): String {
+        val bytes = ByteArray(24)
+        secureRandom.nextBytes(bytes)
+        return "pip_" + Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+    }
+
+    fun maskToken(token: String): String {
+        val clean = token.trim()
+        if (clean.isEmpty()) return "Not set"
+        if (clean.length <= 8) return "••••••••"
+        return "${clean.take(4)}••••${clean.takeLast(4)}"
+    }
+
+    fun classifyTool(toolName: String): McpToolKind {
+        return if (toolName.trim().lowercase(Locale.ROOT) in READ_TOOLS) {
+            McpToolKind.READ
+        } else {
+            McpToolKind.WRITE
+        }
+    }
+
+    /**
+     * Normalizes an endpoint URL entered by the user (`https://...` -> `wss://...`).
+     * Enforces TLS (`wss://`) for public hosts; plaintext `ws://` is allowed strictly
+     * for local loopback or RFC1918 LAN development hosts.
+     */
+    fun normalizeAndValidateEndpoint(raw: String): Result<NormalizedWsEndpoint> {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Enter your Remote MCP server URL first."))
+        }
+        val upgraded = when {
+            trimmed.startsWith("https://", ignoreCase = true) -> "wss://" + trimmed.substring(8)
+            trimmed.startsWith("http://", ignoreCase = true) -> "ws://" + trimmed.substring(7)
+            trimmed.startsWith("wss://", ignoreCase = true) -> trimmed
+            trimmed.startsWith("ws://", ignoreCase = true) -> trimmed
+            else -> return Result.failure(
+                IllegalArgumentException("URL must start with wss:// or https://")
+            )
+        }
+        val uri = runCatching { URI(upgraded) }.getOrElse {
+            return Result.failure(IllegalArgumentException("Invalid server URL format."))
+        }
+        val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
+        val host = uri.host?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (host.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Server URL is missing a valid host."))
+        }
+        val isTls = scheme == "wss"
+        if (!isTls && !isLocalDevHost(host)) {
+            return Result.failure(
+                IllegalArgumentException("Use wss:// or https:// for remote servers (ws:// is only allowed for localhost/LAN).")
+            )
+        }
+        val port = if (uri.port > 0) uri.port else if (isTls) 443 else 80
+        val rawPath = uri.rawPath.takeUnless { it.isNullOrBlank() } ?: "/"
+        val pathWithQuery = if (!uri.rawQuery.isNullOrBlank()) "$rawPath?${uri.rawQuery}" else rawPath
+        return Result.success(
+            NormalizedWsEndpoint(
+                wsUri = uri,
+                host = host,
+                port = port,
+                isTls = isTls,
+                pathWithQuery = pathWithQuery
+            )
+        )
+    }
+
+    fun isLocalDevHost(host: String): Boolean {
+        val h = host.trim().lowercase(Locale.ROOT).removeSurrounding("[", "]")
+        if (h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "10.0.2.2") return true
+        if (h.startsWith("192.168.") || h.startsWith("10.")) return true
+        val match172 = Regex("""^172\.(\d{1,3})\.\d{1,3}\.\d{1,3}$""").matchEntire(h)
+        if (match172 != null) {
+            val second = match172.groupValues[1].toIntOrNull() ?: return false
+            if (second in 16..31) return true
+        }
+        return false
+    }
+
+    fun isSafeNavigationUrl(rawUrl: String): Boolean {
+        val clean = rawUrl.trim()
+        if (clean.isEmpty()) return false
+        val uri = runCatching { URI(clean) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return false
+        if (scheme != "http" && scheme != "https") return false
+        return !uri.host.isNullOrBlank()
+    }
+
+    fun extractHostLabel(url: String): String {
+        if (url.isBlank()) return "active tab"
+        return AgentAutofillLogic.normalizeDomain(url).ifBlank { url.take(28) }
+    }
+
+    fun buildApprovalDescription(
+        toolName: String,
+        targetHost: String,
+        expectedLabel: String,
+        url: String,
+        maskedText: String
+    ): String {
+        val site = targetHost.ifBlank { "this site" }
+        return when (toolName.lowercase(Locale.ROOT)) {
+            "open_url", "navigate" -> "Open ${extractHostLabel(url)} in Pip Pip?"
+            "click", "click_element" -> {
+                val target = expectedLabel.ifBlank { "element" }
+                "Click \"$target\" on $site?"
+            }
+            "submit_form" -> "Submit form on $site?"
+            "type", "type_text" -> {
+                val target = expectedLabel.ifBlank { "field" }
+                val preview = maskedText.take(40)
+                "Type \"$preview\" into \"$target\" on $site?"
+            }
+            "select", "select_option" -> {
+                val target = expectedLabel.ifBlank { "dropdown" }
+                "Select \"${maskedText.take(32)}\" in \"$target\" on $site?"
+            }
+            "press_key" -> "Press key \"${maskedText.take(16)}\" on $site?"
+            "scroll" -> "Scroll page on $site?"
+            "capture_screenshot" -> "Share a screenshot of $site with your MCP server?"
+            else -> "Allow MCP tool \"$toolName\" on $site?"
+        }
+    }
+
+    fun nextReconnectDelayMs(attempt: Int): Long {
+        val safeAttempt = attempt.coerceIn(0, 5)
+        return (2_000L shl safeAttempt).coerceAtMost(30_000L)
+    }
+
+    fun buildInitializeResult(protocolVersion: String = "2024-11-05"): JSONObject {
+        return JSONObject()
+            .put("protocolVersion", protocolVersion)
+            .put(
+                "capabilities",
+                JSONObject().put("tools", JSONObject().put("listChanged", false))
+            )
+            .put(
+                "serverInfo",
+                JSONObject()
+                    .put("name", "pip-pip-android-bridge")
+                    .put("version", "1.1.0")
+            )
+    }
+
+    data class McpToolSpec(
+        val name: String,
+        val description: String,
+        val requiredArgs: List<String> = emptyList(),
+        val argTypes: Map<String, String> = emptyMap()
+    )
+
+    val TOOL_SPECS: List<McpToolSpec> = listOf(
+        McpToolSpec("ping", "Check bridge connectivity."),
+        McpToolSpec("get_active_tab", "Return URL, title, and loading state of the active tab."),
+        McpToolSpec("list_tabs", "List all open browser tabs."),
+        McpToolSpec("snapshot", "Capture compact interactive DOM element refs on the active page."),
+        McpToolSpec("read_page", "Extract clean readable text from the active page."),
+        McpToolSpec("extract_tables", "Extract structured HTML tables as CSV."),
+        McpToolSpec(
+            name = "capture_screenshot",
+            description = "Capture a scaled JPEG viewport screenshot of the active tab (approval-gated).",
+            argTypes = mapOf("scale" to "number")
+        ),
+        McpToolSpec(
+            name = "open_url",
+            description = "Navigate active tab to an http/https URL.",
+            requiredArgs = listOf("url"),
+            argTypes = mapOf("url" to "string")
+        ),
+        McpToolSpec(
+            name = "click_element",
+            description = "Click an element by snapshotId, targetId, and expectedLabel.",
+            requiredArgs = listOf("snapshotId", "targetId", "expectedLabel"),
+            argTypes = mapOf("snapshotId" to "integer", "targetId" to "integer", "expectedLabel" to "string")
+        ),
+        McpToolSpec(
+            name = "type_text",
+            description = "Type text or {{VAULT:key}} token into a field.",
+            requiredArgs = listOf("snapshotId", "targetId", "text", "expectedLabel"),
+            argTypes = mapOf(
+                "snapshotId" to "integer",
+                "targetId" to "integer",
+                "text" to "string",
+                "expectedLabel" to "string"
+            )
+        ),
+        McpToolSpec(
+            name = "select_option",
+            description = "Select an option in a native <select> or custom combobox.",
+            requiredArgs = listOf("snapshotId", "targetId", "value", "expectedLabel"),
+            argTypes = mapOf(
+                "snapshotId" to "integer",
+                "targetId" to "integer",
+                "value" to "string",
+                "expectedLabel" to "string"
+            )
+        ),
+        McpToolSpec(
+            name = "press_key",
+            description = "Send a safe key (Enter, Escape, Tab, Backspace, ArrowDown, ArrowUp).",
+            requiredArgs = listOf("key"),
+            argTypes = mapOf("key" to "string")
+        ),
+        McpToolSpec(
+            name = "scroll",
+            description = "Scroll the active page (down, up, top, bottom).",
+            argTypes = mapOf("direction" to "string")
+        )
+    )
+
+    fun buildToolsListResult(): JSONObject {
+        val list = org.json.JSONArray()
+        TOOL_SPECS.forEach { spec ->
+            val props = JSONObject()
+            spec.argTypes.forEach { (arg, type) ->
+                props.put(arg, JSONObject().put("type", type))
+            }
+            val schema = JSONObject()
+                .put("type", "object")
+                .put("properties", props)
+            if (spec.requiredArgs.isNotEmpty()) {
+                schema.put("required", org.json.JSONArray(spec.requiredArgs))
+            }
+            list.put(
+                JSONObject()
+                    .put("name", spec.name)
+                    .put("description", spec.description)
+                    .put("inputSchema", schema)
+            )
+        }
+        return JSONObject().put("tools", list)
+    }
+
+    fun buildFastMcpEnvSnippet(endpointUrl: String): String {
+        val cleanUrl = endpointUrl.trim().ifBlank { "wss://bridge.mydomain.com/mcp" }
+        return buildString {
+            appendLine("# Paste your copied pairing token into your server environment:")
+            appendLine("PIP_PIP_BRIDGE_URL=\"$cleanUrl\"")
+            appendLine("PIP_PIP_BRIDGE_TOKEN=\"<PASTE_COPIED_TOKEN_HERE>\"")
+            appendLine("# Send header on WebSocket upgrade:")
+            append("Authorization: Bearer \$PIP_PIP_BRIDGE_TOKEN")
+        }
+    }
+
+    fun buildJsonRpcResult(id: Any?, result: JSONObject): String {
+        return JSONObject().apply {
+            put("jsonrpc", "2.0")
+            if (id != null) put("id", id) else put("id", JSONObject.NULL)
+            put("result", result)
+        }.toString()
+    }
+
+    fun buildJsonRpcError(id: Any?, code: Int, message: String): String {
+        return JSONObject().apply {
+            put("jsonrpc", "2.0")
+            if (id != null) put("id", id) else put("id", JSONObject.NULL)
+            put(
+                "error",
+                JSONObject().apply {
+                    put("code", code)
+                    put("message", message.take(240))
+                }
+            )
+        }.toString()
+    }
+
+    fun buildHelloMessage(appVersion: String = "1.0.0"): String {
+        val tools = org.json.JSONArray(
+            listOf(
+                "ping",
+                "get_active_tab",
+                "list_tabs",
+                "snapshot",
+                "read_page",
+                "extract_tables",
+                "capture_screenshot",
+                "open_url",
+                "click_element",
+                "type_text",
+                "select_option",
+                "submit_form",
+                "press_key",
+                "scroll"
+            )
+        )
+        return JSONObject().apply {
+            put("jsonrpc", "2.0")
+            put("method", "bridge/hello")
+            put(
+                "params",
+                JSONObject().apply {
+                    put("client", "pip-pip-android")
+                    put("version", appVersion)
+                    put("tools", tools)
+                }
+            )
+        }.toString()
+    }
+
+    fun computeWebSocketAccept(clientKey: String): String {
+        val digest = MessageDigest.getInstance("SHA-1")
+        val hash = digest.digest((clientKey.trim() + WS_GUID).toByteArray(Charsets.US_ASCII))
+        return Base64.getEncoder().encodeToString(hash)
+    }
+
+    fun formatTimestamp(timestampMs: Long): String {
+        return SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(timestampMs))
+    }
+}

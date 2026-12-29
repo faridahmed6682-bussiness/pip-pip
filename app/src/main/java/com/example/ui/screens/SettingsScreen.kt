@@ -19,17 +19,22 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -73,9 +78,12 @@ fun SettingsScreen(
     onSetMascotAnimationMode: (MascotAnimationMode) -> Unit = {},
     onSetBlockPopups: (Boolean) -> Unit = {},
     onSetAutoResumeAfterHandover: (Boolean) -> Unit = {},
+    onAddAgentBlockedDomain: (String) -> Unit = {},
+    onRemoveAgentBlockedDomain: (String) -> Unit = {},
     aiKeyCount: Int = 0,
     aiRoutingLabel: String = "Auto (By Task)",
     autofillFieldCount: Int = 0,
+    mcpStatusLabel: String = "Offline",
     modifier: Modifier = Modifier
 ) {
     var showWebRtcDialog by remember { mutableStateOf(false) }
@@ -83,6 +91,7 @@ fun SettingsScreen(
     var showThemeDialog by remember { mutableStateOf(false) }
     var showMascotDialog by remember { mutableStateOf(false) }
     var showClearConfirm by remember { mutableStateOf(false) }
+    var showAgentBlocklistDialog by remember { mutableStateOf(false) }
 
     Box(
         modifier = modifier
@@ -131,6 +140,24 @@ fun SettingsScreen(
                         subtitle = "Automatically hand back control to the agent once login/CAPTCHA completion is detected.",
                         checked = settings.autoResumeAfterHandover,
                         onCheckedChange = onSetAutoResumeAfterHandover
+                    )
+                    HorizontalDivider()
+                    ClickableSettingRow(
+                        title = "Never Run Agent Here",
+                        subtitle = if (settings.agentBlockedDomains.isEmpty()) {
+                            "Block banking or private domains where the agent must never run."
+                        } else {
+                            "${settings.agentBlockedDomains.size} domain(s) blocked: ${settings.agentBlockedDomains.take(3).joinToString(", ")}"
+                        },
+                        onClick = { showAgentBlocklistDialog = true },
+                        tag = "settings_agent_blocklist"
+                    )
+                    HorizontalDivider()
+                    ClickableSettingRow(
+                        title = "Remote MCP Bridge Control",
+                        subtitle = "Status: $mcpStatusLabel — Pair a FastMCP or mcp-kotlin-sdk server over wss:// with approvals & local vault masking.",
+                        onClick = { onNavigate(InternalUrls.MCP_BRIDGE) },
+                        tag = "settings_mcp_bridge"
                     )
                 }
             }
@@ -469,6 +496,15 @@ fun SettingsScreen(
         )
     }
 
+    if (showAgentBlocklistDialog) {
+        AgentBlocklistDialog(
+            blockedDomains = settings.agentBlockedDomains,
+            onAdd = onAddAgentBlockedDomain,
+            onRemove = onRemoveAgentBlockedDomain,
+            onDismiss = { showAgentBlocklistDialog = false }
+        )
+    }
+
     if (showClearConfirm) {
         AlertDialog(
             onDismissRequest = { showClearConfirm = false },
@@ -552,4 +588,84 @@ private fun ToggleSettingRow(
         }
         Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
+}
+
+@Composable
+internal fun AgentBlocklistDialog(
+    blockedDomains: Set<String>,
+    onAdd: (String) -> Unit,
+    onRemove: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var domainInput by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(Icons.Default.Security, contentDescription = null) },
+        title = { Text("Never Run Agent Here") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "The agent refuses to start, act, or navigate on any domain listed below (subdomains included).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    OutlinedTextField(
+                        value = domainInput,
+                        onValueChange = { domainInput = it },
+                        label = { Text("Domain (e.g. bank.com)") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f).testTag("blocklist_domain_input")
+                    )
+                    Button(
+                        onClick = {
+                            onAdd(domainInput)
+                            domainInput = ""
+                        },
+                        enabled = domainInput.contains('.'),
+                        modifier = Modifier.testTag("blocklist_add_button")
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = "Add blocked domain", modifier = Modifier.size(18.dp))
+                    }
+                }
+                if (blockedDomains.isEmpty()) {
+                    Text(
+                        "No domains blocked yet.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    LazyColumn(modifier = Modifier.heightIn(max = 180.dp)) {
+                        items(blockedDomains.sorted().size) { idx ->
+                            val host = blockedDomains.sorted()[idx]
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(host, style = MaterialTheme.typography.bodyMedium)
+                                IconButton(
+                                    onClick = { onRemove(host) },
+                                    modifier = Modifier.testTag("blocklist_remove_$host")
+                                ) {
+                                    Icon(
+                                        Icons.Default.Close,
+                                        contentDescription = "Remove $host",
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Done") }
+        }
+    )
 }

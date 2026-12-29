@@ -228,7 +228,8 @@ data class BrowserSettings(
     val pinExtensionsButton: Boolean = true,
     val mascotAnimationMode: MascotAnimationMode = MascotAnimationMode.ON,
     val blockPopups: Boolean = true,
-    val autoResumeAfterHandover: Boolean = false
+    val autoResumeAfterHandover: Boolean = false,
+    val agentBlockedDomains: Set<String> = emptySet()
 )
 
 data class QuickShortcut(
@@ -245,6 +246,7 @@ object InternalUrls {
     const val SETTINGS = "chrome://settings"
     const val AI_PROVIDERS = "chrome://ai-providers"
     const val AUTOFILL = "chrome://autofill"
+    const val MCP_BRIDGE = "chrome://mcp-bridge"
     const val BOOKMARKS = "chrome://bookmarks"
     const val HISTORY = "chrome://history"
     const val DOWNLOADS = "chrome://downloads"
@@ -259,6 +261,7 @@ object InternalUrls {
         SETTINGS to "Privacy, Security & WebRTC Settings",
         AI_PROVIDERS to "AI Providers, API Keys & Free Fallback Models",
         AUTOFILL to "Autofill Profile Vault (Encrypted Non-Sensitive)",
+        MCP_BRIDGE to "Remote MCP Bridge Control & Approvals",
         BOOKMARKS to "Saved Bookmarks",
         HISTORY to "Browsing History",
         DOWNLOADS to "Download Manager",

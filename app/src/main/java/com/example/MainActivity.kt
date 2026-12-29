@@ -70,6 +70,7 @@ import com.example.ui.components.FindInPageBar
 import com.example.ui.components.FloatingAgentPill
 import com.example.ui.components.GeckoBrowserHost
 import com.example.ui.components.MascotMood
+import com.example.ui.components.McpLiveOverlay
 import com.example.ui.components.OverflowMenuOverlay
 import com.example.ui.components.PipPipMascot
 import com.example.ui.components.ReaderModeSheet
@@ -83,6 +84,7 @@ import com.example.ui.screens.DownloadsScreen
 import com.example.ui.screens.ExtensionsScreen
 import com.example.ui.screens.FlagsScreen
 import com.example.ui.screens.HistoryScreen
+import com.example.ui.screens.McpBridgeControlScreen
 import com.example.ui.screens.NewTabScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.TabSwitcherScreen
@@ -116,6 +118,16 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleIncomingIntent(intent)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        viewModel.onAppBackgroundChanged(inBackground = false)
+    }
+
+    override fun onStop() {
+        viewModel.onAppBackgroundChanged(inBackground = true)
+        super.onStop()
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
@@ -358,6 +370,14 @@ private fun MunsiBrowserApp(
                                     viewModel.showMessage("No browser available to open this page externally.")
                                 }
                             }
+                        },
+                        mcpStatus = state.mcpBridge.status,
+                        onOpenMcpBridge = {
+                            if (state.mcpBridge.isActive && !state.mcpBridge.showLiveOverlay) {
+                                viewModel.setMcpShowLiveOverlay(true)
+                            } else {
+                                viewModel.navigate(InternalUrls.MCP_BRIDGE)
+                            }
                         }
                     )
                 }
@@ -506,9 +526,12 @@ private fun MunsiBrowserApp(
                                 onSetMascotAnimationMode = viewModel::setMascotAnimationMode,
                                 onSetBlockPopups = viewModel::setBlockPopups,
                                 onSetAutoResumeAfterHandover = viewModel::setAutoResumeAfterHandover,
+                                onAddAgentBlockedDomain = viewModel::addAgentBlockedDomain,
+                                onRemoveAgentBlockedDomain = viewModel::removeAgentBlockedDomain,
                                 aiKeyCount = state.aiKeyConfig.configuredCount(),
                                 aiRoutingLabel = state.aiKeyConfig.routingPreference.label,
-                                autofillFieldCount = state.autofillProfile.filledFieldCount()
+                                autofillFieldCount = state.autofillProfile.filledFieldCount(),
+                                mcpStatusLabel = state.mcpBridge.status.label
                             )
 
                             InternalUrls.AI_PROVIDERS -> AiProvidersScreen(
@@ -527,6 +550,25 @@ private fun MunsiBrowserApp(
                                 profile = state.autofillProfile,
                                 onSaveProfile = viewModel::saveAutofillProfile,
                                 onClearProfile = viewModel::clearAutofillProfile,
+                                onBack = { viewModel.navigate(InternalUrls.SETTINGS) }
+                            )
+
+                            InternalUrls.MCP_BRIDGE -> McpBridgeControlScreen(
+                                bridgeState = state.mcpBridge,
+                                blockedDomains = state.settings.agentBlockedDomains,
+                                onUpdateEndpoint = viewModel::updateMcpEndpoint,
+                                onConnect = viewModel::connectMcpBridge,
+                                onDisconnect = { viewModel.disconnectMcpBridge() },
+                                onTogglePause = viewModel::toggleMcpPause,
+                                onRotateToken = viewModel::rotateMcpToken,
+                                onSetAutoAllowRead = viewModel::setMcpAutoAllowRead,
+                                onSetAlwaysAskWrite = viewModel::setMcpAlwaysAskWrite,
+                                onSetVaultMasking = viewModel::setMcpVaultMasking,
+                                onSetAllowBackground = viewModel::setMcpAllowBackground,
+                                onClearLog = viewModel::clearMcpActivityLog,
+                                onAddBlockedDomain = viewModel::addAgentBlockedDomain,
+                                onRemoveBlockedDomain = viewModel::removeAgentBlockedDomain,
+                                onNotice = viewModel::showMessage,
                                 onBack = { viewModel.navigate(InternalUrls.SETTINGS) }
                             )
 
@@ -576,6 +618,8 @@ private fun MunsiBrowserApp(
                     selectedMode = state.agentMode,
                     bgAgentTabs = state.bgAgentTabs,
                     researchSources = state.agentSources,
+                    recipes = state.agentRecipes,
+                    auditLog = state.agentAuditLog,
                     onSelectMode = viewModel::setAgentMode,
                     onOpenSourceUrl = { url ->
                         viewModel.setShowAgentPanel(false)
@@ -590,7 +634,11 @@ private fun MunsiBrowserApp(
                     onDenyPending = viewModel::denyPendingAgentAction,
                     onQuickSnapshot = viewModel::quickAgentSnapshot,
                     onQuickReadPage = viewModel::quickAgentReadPage,
+                    onQuickExtractTable = viewModel::quickAgentExtractTable,
                     onQuickScroll = viewModel::quickAgentScroll,
+                    onSaveRecipe = viewModel::saveAgentRecipe,
+                    onDeleteRecipe = viewModel::deleteAgentRecipe,
+                    onClearAuditLog = viewModel::clearAgentAuditLog,
                     onOpenKeys = {
                         viewModel.setShowAgentPanel(false)
                         viewModel.navigate(InternalUrls.AI_PROVIDERS)
@@ -620,6 +668,21 @@ private fun MunsiBrowserApp(
                     onExpand = { viewModel.setShowAgentPanel(true) },
                     onHandBack = viewModel::resumeAgentAfterCaptcha,
                     onStop = viewModel::stopAgent
+                )
+            }
+
+            if (!state.showTabSwitcher && !state.showAgentPanel && activeTab.url != InternalUrls.MCP_BRIDGE) {
+                McpLiveOverlay(
+                    bridgeState = state.mcpBridge,
+                    onTogglePause = viewModel::toggleMcpPause,
+                    onTakeControl = viewModel::takeControlFromMcp,
+                    onApprove = viewModel::approvePendingMcpAction,
+                    onDeny = viewModel::denyPendingMcpAction,
+                    onOpenSettings = { viewModel.navigate(InternalUrls.MCP_BRIDGE) },
+                    onMinimize = { viewModel.setMcpShowLiveOverlay(false) },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = if (state.settings.bottomToolbar && !isFullScreenVideo) 104.dp else 0.dp)
                 )
             }
 

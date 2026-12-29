@@ -50,4 +50,15 @@
     <string name="agent_voice_lang_bn">বাং</string>
     <string name="agent_voice_lang_en">EN</string>
     <string name="cd_profile">Profile and Incognito</string>
+    <string name="mcp_bridge_title">MCP Bridge Control</string>
+    <string name="mcp_section_connection">Remote Server Connection</string>
+    <string name="mcp_section_security">Security &amp; Approvals</string>
+    <string name="mcp_section_log">Live Activity Log</string>
+    <string name="mcp_endpoint_label">Remote MCP endpoint</string>
+    <string name="mcp_rotate_token">Rotate Token</string>
+    <string name="mcp_connect">Connect</string>
+    <string name="mcp_disconnect">Disconnect</string>
+    <string name="cd_copy_token">Copy pairing token</string>
+    <string name="mcp_live_badge">MCP Live</string>
+    <string name="mcp_paused_badge">MCP Paused</string>
 </resources>

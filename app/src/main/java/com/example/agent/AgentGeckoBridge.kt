@@ -154,6 +154,35 @@ object AgentGeckoBridge {
         )
     }
 
+    suspend fun extractTables(session: GeckoSession): ExtractedTableData? {
+        val res = GeckoEngine.sendBridgeCommand(
+            session = session,
+            cmd = "extract_tables",
+            timeoutMs = 4500L
+        ) ?: return null
+        if (!res.optBoolean("found", false)) return null
+        val headers = parseStringArray(res.optJSONArray("headers"), limit = 8)
+        val rowsArr = res.optJSONArray("rows") ?: return null
+        val rows = buildList {
+            for (i in 0 until rowsArr.length().coerceAtMost(40)) {
+                val r = rowsArr.optJSONArray(i) ?: continue
+                val cells = buildList {
+                    for (j in 0 until r.length().coerceAtMost(8)) {
+                        add(r.optString(j, "").trim())
+                    }
+                }
+                if (cells.any { it.isNotEmpty() }) add(cells)
+            }
+        }
+        if (rows.isEmpty()) return null
+        return ExtractedTableData(
+            title = res.optString("title", "Extracted Data").ifBlank { "Extracted Data" },
+            sourceUrl = res.optString("url", ""),
+            headers = headers,
+            rows = rows
+        )
+    }
+
     suspend fun setOverlayMarks(session: GeckoSession, visible: Boolean): Boolean {
         val res = GeckoEngine.sendBridgeCommand(
             session = session,

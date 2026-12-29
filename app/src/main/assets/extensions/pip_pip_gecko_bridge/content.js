@@ -1092,6 +1092,7 @@
         } catch (_) {}
         const occ = checkOcclusion(el);
         if (!occ.ok) return { status: "OCCLUDED", blocker: occ.blocker };
+        flashTargetHighlight(el, "Click");
         const evtOpts = {
           bubbles: true,
           cancelable: true,
@@ -1139,6 +1140,7 @@
         } catch (_) {}
         const occ = checkOcclusion(el);
         if (!occ.ok) return { status: "OCCLUDED", blocker: occ.blocker };
+        flashTargetHighlight(el, "Type");
         if (typeof el.focus === "function") {
           try {
             el.focus({ preventScroll: true });
@@ -1168,10 +1170,12 @@
         }
         if ((el.tagName || "").toUpperCase() !== "SELECT" || !el.options) {
           if (isCustomCombobox(el)) {
+            flashTargetHighlight(el, "Select");
             return selectCustomComboboxOption(el, msg.value);
           }
           return { status: "OPTION_NOT_FOUND", requested: String(msg.value || "") };
         }
+        flashTargetHighlight(el, "Select");
         const wanted = String(msg.value || "").trim().toLowerCase();
         let matchIdx = -1;
         for (let i = 0; i < el.options.length; i++) {
@@ -1193,6 +1197,9 @@
         el.dispatchEvent(new Event("input", { bubbles: true }));
         el.dispatchEvent(new Event("change", { bubbles: true }));
         return { status: "OK" };
+      }
+      case "extract_tables": {
+        return extractStructuredTables();
       }
       case "dom_html": {
         const html = document.documentElement
@@ -1305,6 +1312,129 @@
       }
       default:
         return { error: "Unknown command: " + String(cmd) };
+    }
+  }
+
+  function flashTargetHighlight(el, actionTag) {
+    try {
+      if (!el || !el.getBoundingClientRect || !document.body) return;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const old = document.getElementById("__pip_pip_highlight_ring");
+      if (old) old.remove();
+      const ring = document.createElement("div");
+      ring.id = "__pip_pip_highlight_ring";
+      ring.style.cssText = [
+        "position:fixed",
+        "pointer-events:none",
+        "z-index:2147483647",
+        "left:" + Math.max(0, Math.round(rect.left - 3)) + "px",
+        "top:" + Math.max(0, Math.round(rect.top - 3)) + "px",
+        "width:" + Math.round(rect.width + 6) + "px",
+        "height:" + Math.round(rect.height + 6) + "px",
+        "border:2.5px solid #00E5A3",
+        "border-radius:8px",
+        "box-shadow:0 0 0 3px rgba(0,229,163,0.22), 0 0 14px rgba(0,229,163,0.45)",
+        "transition:opacity 0.25s ease",
+        "opacity:1",
+      ].join(";");
+      if (actionTag) {
+        const pill = document.createElement("span");
+        pill.textContent = "Pip " + actionTag;
+        pill.style.cssText = [
+          "position:absolute",
+          "top:-18px",
+          "left:0",
+          "background:#00A37A",
+          "color:#fff",
+          "font:600 10px/1.2 sans-serif",
+          "padding:2px 6px",
+          "border-radius:6px",
+          "white-space:nowrap",
+        ].join(";");
+        ring.appendChild(pill);
+      }
+      document.body.appendChild(ring);
+      setTimeout(() => {
+        ring.style.opacity = "0";
+        setTimeout(() => {
+          try { ring.remove(); } catch (_) {}
+        }, 280);
+      }, 650);
+    } catch (_) {}
+  }
+
+  function extractStructuredTables() {
+    try {
+      const cleanCell = (s) => String(s || "").replace(/\s+/g, " ").trim().slice(0, 120);
+      const isSensitiveContainer = (node) => {
+        try {
+          if (node.querySelector && node.querySelector('input[type="password"]')) return true;
+        } catch (_) {}
+        return false;
+      };
+      const tables = Array.from(document.querySelectorAll("table")).filter((t) => {
+        if (!isVisible(t) || isSensitiveContainer(t)) return false;
+        const rows = t.querySelectorAll("tr");
+        return rows.length >= 2;
+      });
+      if (tables.length > 0) {
+        tables.sort((a, b) => b.querySelectorAll("tr").length - a.querySelectorAll("tr").length);
+        const best = tables[0];
+        const allRows = Array.from(best.querySelectorAll("tr"));
+        let headers = [];
+        const dataRows = [];
+        for (let i = 0; i < allRows.length && dataRows.length < 40; i++) {
+          const r = allRows[i];
+          const ths = Array.from(r.querySelectorAll("th"));
+          const tds = Array.from(r.querySelectorAll("td"));
+          if (i === 0 && ths.length >= 2 && tds.length === 0) {
+            headers = ths.slice(0, 8).map((c) => cleanCell(c.innerText || c.textContent));
+          } else if (tds.length >= 2) {
+            const vals = tds.slice(0, 8).map((c) => cleanCell(c.innerText || c.textContent));
+            if (vals.some((v) => v.length > 0)) dataRows.push(vals);
+          } else if (ths.length >= 2 && headers.length === 0) {
+            headers = ths.slice(0, 8).map((c) => cleanCell(c.innerText || c.textContent));
+          }
+        }
+        if (dataRows.length > 0) {
+          return {
+            found: true,
+            title: cleanCell(document.title || "Table"),
+            url: location.href || "",
+            headers,
+            rows: dataRows,
+          };
+        }
+      }
+
+      // Fallback: extract repeated list/article cards with links
+      const items = [];
+      const listNodes = Array.from(document.querySelectorAll("article, main li, [role='listitem']"))
+        .filter((el) => isVisible(el) && !isSensitiveContainer(el));
+      const seenTitles = new Set();
+      for (const node of listNodes) {
+        if (items.length >= 25) break;
+        const link = node.querySelector && node.querySelector("a[href]");
+        const rawTitle = cleanCell((link && (link.innerText || link.textContent)) || node.innerText || "");
+        if (rawTitle.length < 4 || seenTitles.has(rawTitle)) continue;
+        seenTitles.add(rawTitle);
+        const rawSnippet = cleanCell((node.innerText || "").replace(rawTitle, ""));
+        const href = link && link.href ? String(link.href).slice(0, 200) : "";
+        items.push([rawTitle, rawSnippet.slice(0, 100), href]);
+      }
+      if (items.length >= 3) {
+        return {
+          found: true,
+          title: cleanCell(document.title || "Page List"),
+          url: location.href || "",
+          headers: ["Title", "Details", "Link"],
+          rows: items,
+        };
+      }
+      return { found: false, title: cleanCell(document.title || ""), url: location.href || "", headers: [], rows: [] };
+    } catch (_) {
+      return { found: false, title: "", url: location.href || "", headers: [], rows: [] };
     }
   }
 

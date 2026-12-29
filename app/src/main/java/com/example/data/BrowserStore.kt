@@ -24,6 +24,8 @@ class BrowserStore(private val context: Context) {
         val AGENT_CHECKPOINT = stringPreferencesKey("agent_checkpoint_json")
         val OFFLINE_QUEUE = stringPreferencesKey("offline_queue_json")
         val DOWNLOADS = stringPreferencesKey("downloads_json")
+        val AGENT_RECIPES = stringPreferencesKey("agent_recipes_json")
+        val AGENT_AUDIT_LOG = stringPreferencesKey("agent_audit_log_json")
     }
 
     suspend fun loadSettings(): BrowserSettings {
@@ -34,6 +36,13 @@ class BrowserStore(private val context: Context) {
             val disabledSet = buildSet {
                 for (i in 0 until disabledArr.length()) {
                     add(disabledArr.getString(i))
+                }
+            }
+            val agentBlockedArr = o.optJSONArray("agentBlockedDomains") ?: JSONArray()
+            val agentBlockedSet = buildSet {
+                for (i in 0 until agentBlockedArr.length()) {
+                    val d = com.example.agent.AgentAutofillLogic.normalizeDomain(agentBlockedArr.getString(i))
+                    if (d.isNotBlank()) add(d)
                 }
             }
             BrowserSettings(
@@ -57,7 +66,8 @@ class BrowserStore(private val context: Context) {
                     MascotAnimationMode.valueOf(o.optString("mascotAnimationMode", "ON"))
                 }.getOrDefault(MascotAnimationMode.ON),
                 blockPopups = o.optBoolean("blockPopups", true),
-                autoResumeAfterHandover = o.optBoolean("autoResumeAfterHandover", false)
+                autoResumeAfterHandover = o.optBoolean("autoResumeAfterHandover", false),
+                agentBlockedDomains = agentBlockedSet
             )
         }.getOrDefault(BrowserSettings())
     }
@@ -83,6 +93,7 @@ class BrowserStore(private val context: Context) {
             put("mascotAnimationMode", settings.mascotAnimationMode.name)
             put("blockPopups", settings.blockPopups)
             put("autoResumeAfterHandover", settings.autoResumeAfterHandover)
+            put("agentBlockedDomains", JSONArray(settings.agentBlockedDomains.toList()))
         }
         context.browserDataStore.edit { it[Keys.SETTINGS] = o.toString() }
     }
@@ -330,5 +341,28 @@ class BrowserStore(private val context: Context) {
             })
         }
         context.browserDataStore.edit { it[Keys.DOWNLOADS] = arr.toString() }
+    }
+
+    suspend fun loadAgentRecipes(): List<com.example.agent.AgentRecipe> {
+        val raw = context.browserDataStore.data.map { it[Keys.AGENT_RECIPES] }.first()
+        val custom = com.example.agent.AgentWorkflowTools.decodeCustomRecipes(raw)
+        return com.example.agent.AgentWorkflowTools.DEFAULT_RECIPES + custom
+    }
+
+    suspend fun saveAgentRecipes(recipes: List<com.example.agent.AgentRecipe>) {
+        context.browserDataStore.edit {
+            it[Keys.AGENT_RECIPES] = com.example.agent.AgentWorkflowTools.encodeRecipes(recipes)
+        }
+    }
+
+    suspend fun loadAgentAuditLog(): List<com.example.agent.AgentAuditEntry> {
+        val raw = context.browserDataStore.data.map { it[Keys.AGENT_AUDIT_LOG] }.first()
+        return com.example.agent.AgentWorkflowTools.decodeAuditLog(raw)
+    }
+
+    suspend fun saveAgentAuditLog(entries: List<com.example.agent.AgentAuditEntry>) {
+        context.browserDataStore.edit {
+            it[Keys.AGENT_AUDIT_LOG] = com.example.agent.AgentWorkflowTools.encodeAuditLog(entries)
+        }
     }
 }

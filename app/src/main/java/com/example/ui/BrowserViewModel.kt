@@ -26,6 +26,7 @@ import com.example.data.ThemeMode
 import com.example.data.WebRtcPolicy
 import com.example.agent.AgentActionCacheLogic
 import com.example.agent.AgentActionCacheStore
+import com.example.agent.AgentAuditEntry
 import com.example.agent.AgentAutofillLogic
 import com.example.agent.AgentAutofillVault
 import com.example.agent.AgentBackendClient
@@ -34,6 +35,8 @@ import com.example.agent.AgentGeckoBridge
 import com.example.agent.AgentKeySnapshot
 import com.example.agent.AgentKeyVault
 import com.example.agent.AgentLoopGuard
+import com.example.agent.AgentRecipe
+import com.example.agent.AgentWorkflowTools
 import com.example.agent.CachedAgentAction
 import com.example.agent.AgentPlanStep
 import com.example.agent.AgentSafetyGuard
@@ -53,8 +56,19 @@ import com.example.agent.ResearchSource
 import com.example.engine.ContentBlocker
 import com.example.engine.ExtensionInstaller
 import com.example.engine.GeckoEngine
+import com.example.mcp.McpActivityEntry
+import com.example.mcp.McpActivityStatus
+import com.example.mcp.McpBridgeConfig
+import com.example.mcp.McpBridgeLogic
+import com.example.mcp.McpBridgeUiState
+import com.example.mcp.McpBridgeVault
+import com.example.mcp.McpConnectionStatus
+import com.example.mcp.McpToolKind
+import com.example.mcp.McpWebSocketTransport
+import com.example.mcp.PendingMcpApproval
 import com.example.ui.components.AgentChatMessage
 import com.example.ui.components.PendingAgentApproval
+import org.json.JSONArray
 import org.json.JSONObject
 import org.mozilla.geckoview.GeckoSession
 import java.util.concurrent.CopyOnWriteArrayList
@@ -127,7 +141,12 @@ data class BrowserUiState(
     val recentlyClosedTabs: List<BrowserTab> = emptyList(),
     val actionCacheCount: Int = 0,
     // Encrypted non-sensitive autofill profile (AES-GCM via AgentAutofillVault)
-    val autofillProfile: AutofillProfile = AutofillProfile()
+    val autofillProfile: AutofillProfile = AutofillProfile(),
+    // Saved one-tap recipes & compact run audit history
+    val agentRecipes: List<AgentRecipe> = AgentWorkflowTools.DEFAULT_RECIPES,
+    val agentAuditLog: List<AgentAuditEntry> = emptyList(),
+    // Remote MCP Bridge state (pairing token & endpoint encrypted in McpBridgeVault)
+    val mcpBridge: McpBridgeUiState = McpBridgeUiState()
 ) {
     val activeTab: BrowserTab
         get() = tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
@@ -188,6 +207,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             val aiKeyConfig = AgentKeyVault.load(application.applicationContext)
             val autofillProfile = AgentAutofillVault.load(application.applicationContext)
             val cachedActions = AgentActionCacheStore.load(application.applicationContext)
+            val agentRecipes = store.loadAgentRecipes()
+            val agentAuditLog = store.loadAgentAuditLog()
+            val mcpConfig = McpBridgeVault.load(application.applicationContext)
 
             val syncedSettings = settings.copy(
                 bottomToolbar = flags.firstOrNull { it.id == "android-bottom-bar" }?.enabled ?: settings.bottomToolbar,
@@ -210,6 +232,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     actionCacheCount = cachedActions.size,
                     agentResumableCheckpoint = savedCheckpoint,
                     agentPlanSteps = savedCheckpoint?.plan.orEmpty(),
+                    agentRecipes = agentRecipes,
+                    agentAuditLog = agentAuditLog,
+                    mcpBridge = state.mcpBridge.copy(config = mcpConfig),
                     initialized = true
                 )
             }
@@ -239,6 +264,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             isDesktopSite = false
         )
         sessions[newTab.id] = session
+        val openedDuringAgent = state.agentRunning
         _uiState.update { s ->
             s.copy(
                 tabs = s.tabs + newTab,
@@ -247,6 +273,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 showMenu = false,
                 showShieldPopup = false,
                 isIncognitoSwitcherFilter = isIncognito
+            )
+        }
+        if (openedDuringAgent) {
+            appendAgentMessage(
+                "system",
+                "Followed link into a new tab — continuing agent there.",
+                badge = "NEW TAB"
             )
         }
         return session
@@ -677,6 +710,62 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun setMascotAnimationMode(mode: MascotAnimationMode) = updateSettings { it.copy(mascotAnimationMode = mode) }
     fun setBlockPopups(enabled: Boolean) = updateSettings { it.copy(blockPopups = enabled) }
     fun setAutoResumeAfterHandover(enabled: Boolean) = updateSettings { it.copy(autoResumeAfterHandover = enabled) }
+
+    fun addAgentBlockedDomain(rawDomain: String) {
+        val domain = AgentAutofillLogic.normalizeDomain(rawDomain)
+        if (domain.isBlank() || !domain.contains('.')) {
+            showMessage("Enter a valid domain (e.g. bank.example.com)")
+            return
+        }
+        updateSettings { it.copy(agentBlockedDomains = it.agentBlockedDomains + domain) }
+        showMessage("Agent blocked on $domain")
+    }
+
+    fun removeAgentBlockedDomain(domain: String) {
+        updateSettings { it.copy(agentBlockedDomains = it.agentBlockedDomains - domain) }
+    }
+
+    fun saveAgentRecipe(title: String, prompt: String, mode: AgentExecutionMode) {
+        val recipe = AgentWorkflowTools.sanitizeRecipe(title, prompt, mode) ?: return
+        val updated = (_uiState.value.agentRecipes + recipe)
+            .distinctBy { "${it.title.lowercase()}|${it.prompt.lowercase()}" }
+        viewModelScope.launch { store.saveAgentRecipes(updated) }
+        _uiState.update { it.copy(agentRecipes = updated, snackbarMessage = "Saved recipe: ${recipe.title}") }
+    }
+
+    fun deleteAgentRecipe(id: String) {
+        val updated = _uiState.value.agentRecipes.filterNot { it.id == id && !it.isBuiltIn }
+        viewModelScope.launch { store.saveAgentRecipes(updated) }
+        _uiState.update { it.copy(agentRecipes = updated) }
+    }
+
+    fun clearAgentAuditLog() {
+        viewModelScope.launch { store.saveAgentAuditLog(emptyList()) }
+        _uiState.update { it.copy(agentAuditLog = emptyList(), snackbarMessage = "Cleared agent audit history") }
+    }
+
+    private fun recordAgentAudit(
+        status: String,
+        summary: String,
+        providerModel: String = ""
+    ) {
+        val goal = activeAgentGoal.trim()
+        if (goal.isEmpty()) return
+        val state = _uiState.value
+        val scrubbedSummary = AgentAutofillLogic.redactVaultSecrets(summary, state.autofillProfile)
+        val entry = AgentAuditEntry(
+            goal = AgentAutofillLogic.redactVaultSecrets(goal, state.autofillProfile),
+            mode = state.agentMode.label,
+            status = status,
+            steps = state.agentStep,
+            host = AgentAutofillLogic.normalizeDomain(state.activeTab.url),
+            providerModel = providerModel,
+            summary = scrubbedSummary
+        )
+        val updated = (listOf(entry) + state.agentAuditLog).take(AgentWorkflowTools.MAX_AUDIT_ENTRIES)
+        viewModelScope.launch { store.saveAgentAuditLog(updated) }
+        _uiState.update { it.copy(agentAuditLog = updated) }
+    }
 
     fun saveAutofillProfile(profile: AutofillProfile) {
         val ctx = getApplication<Application>().applicationContext
@@ -1236,9 +1325,25 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(aiTestStatus = null, aiTestSucceeded = null) }
     }
 
-    private fun appendAgentMessage(role: String, text: String, badge: String = "") {
+    private fun appendAgentMessage(
+        role: String,
+        text: String,
+        badge: String = "",
+        csvData: String = "",
+        csvTitle: String = ""
+    ) {
         _uiState.update { s ->
-            s.copy(agentMessages = (s.agentMessages + AgentChatMessage(role = role, text = text, badge = badge)).takeLast(80))
+            s.copy(
+                agentMessages = (
+                    s.agentMessages + AgentChatMessage(
+                        role = role,
+                        text = text,
+                        badge = badge,
+                        csvData = csvData,
+                        csvTitle = csvTitle
+                    )
+                ).takeLast(80)
+            )
         }
     }
 
@@ -1274,6 +1379,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             )
         }
         appendAgentMessage("system", "Agent stopped. Background tabs closed & RAM freed.", badge = "STOPPED")
+        recordAgentAudit(status = "STOPPED", summary = "Stopped by user")
     }
 
     fun quickAgentSnapshot() {
@@ -1324,6 +1430,31 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun quickAgentExtractTable() {
+        val session = getActiveSession()
+        if (session == null || InternalUrls.isInternal(_uiState.value.activeTab.url)) {
+            appendAgentMessage("system", "Open an HTTP/HTTPS web page with a table or list first.")
+            return
+        }
+        viewModelScope.launch {
+            val table = AgentGeckoBridge.extractTables(session)
+            if (table == null) {
+                appendAgentMessage("system", "No HTML table or structured list found on this page.", badge = "EXTRACT")
+                return@launch
+            }
+            val profile = _uiState.value.autofillProfile
+            val safeCsv = AgentAutofillLogic.redactVaultSecrets(AgentWorkflowTools.toCsv(table), profile)
+            val safePreview = AgentAutofillLogic.redactVaultSecrets(AgentWorkflowTools.toCompactPreview(table), profile)
+            appendAgentMessage(
+                role = "agent",
+                text = safePreview,
+                badge = "TABLE • ${table.totalRows} ROWS",
+                csvData = safeCsv,
+                csvTitle = table.title
+            )
+        }
+    }
+
     fun quickAgentScroll(direction: String) {
         val session = getActiveSession()
         if (session == null || InternalUrls.isInternal(_uiState.value.activeTab.url)) {
@@ -1346,6 +1477,16 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
         if (_uiState.value.activeTab.isIncognito && !agentExt.allowInIncognito) {
             appendAgentMessage("safety", "Pip Pip Agent is disabled in Incognito. Allow it in Extension Details if needed.", badge = "INCOGNITO")
+            return
+        }
+        val activeUrl = _uiState.value.activeTab.url
+        if (!InternalUrls.isInternal(activeUrl) &&
+            AgentWorkflowTools.isDomainBlockedByUser(activeUrl, _uiState.value.settings.agentBlockedDomains)
+        ) {
+            val host = AgentAutofillLogic.normalizeDomain(activeUrl)
+            activeAgentGoal = normalizedGoal
+            appendAgentMessage("safety", "Agent is blocked on $host by your 'Never Run Agent Here' list in Settings.", badge = "BLOCKED SITE")
+            recordAgentAudit(status = "BLOCKED", summary = "User blocklist prevented run on $host")
             return
         }
 
@@ -1429,6 +1570,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     }
                     val modelTag = if (res.providerUsed.isNotBlank()) " • ${res.providerUsed}/${res.modelUsed}" else ""
                     appendAgentMessage("agent", res.answer, badge = "${res.methodLabel}$modelTag")
+                    recordAgentAudit(status = "DONE", summary = res.answer.take(180), providerModel = "${res.providerUsed}/${res.modelUsed}".trim('/'))
                 }.onFailure { err ->
                     _uiState.update { it.copy(agentRunning = false) }
                     appendAgentMessage(
@@ -1436,6 +1578,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         text = err.message ?: "Chat research failed.",
                         badge = "RESEARCH"
                     )
+                    recordAgentAudit(status = "ERROR", summary = err.message ?: "Chat research failed.")
                 }
             } catch (ce: CancellationException) {
                 throw ce
@@ -1526,9 +1669,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     }
                     val modelTag = if (res.providerUsed.isNotBlank()) " • ${res.providerUsed}/${res.modelUsed}" else ""
                     appendAgentMessage("agent", res.answer, badge = "${res.methodLabel}$modelTag")
+                    recordAgentAudit(status = "DONE", summary = res.answer.take(180), providerModel = "${res.providerUsed}/${res.modelUsed}".trim('/'))
                 }.onFailure { err ->
                     _uiState.update { it.copy(agentRunning = false) }
                     appendAgentMessage("safety", err.message ?: "Synthesis failed.", badge = "ERROR")
+                    recordAgentAudit(status = "ERROR", summary = err.message ?: "Synthesis failed.")
                 }
             } catch (ce: CancellationException) {
                 throw ce
@@ -1856,6 +2001,17 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         }
                     }
 
+                    if (!InternalUrls.isInternal(tab.url) &&
+                        AgentWorkflowTools.isDomainBlockedByUser(tab.url, _uiState.value.settings.agentBlockedDomains)
+                    ) {
+                        val host = AgentAutofillLogic.normalizeDomain(tab.url)
+                        persistAgentCheckpoint(AgentTaskCheckpoint.Status.STOPPED, step = step)
+                        _uiState.update { it.copy(agentRunning = false) }
+                        appendAgentMessage("safety", "Stopped: $host is in your 'Never Run Agent Here' blocklist.", badge = "BLOCKED SITE")
+                        recordAgentAudit(status = "BLOCKED", summary = "User blocklist stopped run on $host")
+                        return@launch
+                    }
+
                     val snapshot = if (session != null && !InternalUrls.isInternal(tab.url)) {
                         AgentGeckoBridge.takeSnapshot(session)
                     } else {
@@ -1976,6 +2132,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                                     badge = if (hadVerifiedStep) "VERIFIED DONE" else "DONE"
                                 )
                             }
+                            recordAgentAudit(
+                                status = "DONE",
+                                summary = decision.thought.ifBlank { if (hadVerifiedStep) "Completed & verified" else "Task finished" },
+                                providerModel = providerBadge
+                            )
                             return@launch
                         }
                         "handoff" -> {
@@ -2011,6 +2172,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                                     hadCaptcha = snapshot.captchaDetected,
                                     hadSensitive = hasSensitiveOnScreen
                                 )
+                                recordAgentAudit(status = "HANDOVER", summary = reason, providerModel = providerBadge)
                                 return@launch
                             }
                         }
@@ -2407,6 +2569,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 if (!AgentSafetyGuard.isSafeNavigationUrl(decision.url)) {
                     appendAgentMessage("safety", "Blocked unsafe URL scheme: ${decision.url}", badge = "BLOCKED")
                     AgentActionResult.PausedOrBlocked
+                } else if (AgentWorkflowTools.isDomainBlockedByUser(decision.url, _uiState.value.settings.agentBlockedDomains)) {
+                    val host = AgentAutofillLogic.normalizeDomain(decision.url)
+                    appendAgentMessage("safety", "Blocked navigation to $host (listed in 'Never Run Agent Here').", badge = "BLOCKED SITE")
+                    recordAgentAudit(status = "BLOCKED", summary = "Navigation blocked to $host")
+                    AgentActionResult.PausedOrBlocked
                 } else {
                     val beforeTabUrl = _uiState.value.activeTab.url
                     navigate(decision.url)
@@ -2482,6 +2649,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 if (session == null) {
                     AgentActionResult.PausedOrBlocked
                 } else {
+                    val beforeTabId = _uiState.value.activeTabId
                     val expectedLabel = decision.expectedLabel.ifBlank { targetEl?.label.orEmpty() }
                     var activeTargetId = decision.targetId
                     var activeTargetEl = targetEl
@@ -2513,6 +2681,23 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                                     hadFileInput = true
                                 )
                                 return AgentActionResult.PausedOrBlocked
+                            }
+                            delay(250L)
+                            val openedNewTab = _uiState.value.activeTabId != beforeTabId
+                            if (openedNewTab) {
+                                val nextSession = waitForActiveWebPageReady(timeoutMs = 8_000L)
+                                val nextUrl = _uiState.value.activeTab.url
+                                val outcome = nextSession?.takeIf { GeckoEngine.hasBridgePort(it) }?.let {
+                                    AgentGeckoBridge.waitForDomStableWithFeedback(it, maxWaitMs = 3500L, quietMs = 450L)
+                                }
+                                return AgentActionResult.Executed(
+                                    verification = AgentSafetyGuard.ActionVerification(
+                                        changed = true,
+                                        summary = "Opened new tab at ${nextUrl.take(120)} and switched agent to it." +
+                                            if (outcome?.formErrors.orEmpty().isNotEmpty()) " | FORM_ERRORS: ${scrubFeedback(outcome?.formErrors.orEmpty()).joinToString("; ")}" else ""
+                                    ),
+                                    updatedSnapshot = null
+                                )
                             }
                             val outcome = AgentGeckoBridge.waitForDomStableWithFeedback(session, maxWaitMs = 4000L, quietMs = 480L)
                             AgentActionResult.Executed(
@@ -2738,7 +2923,703 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    // --- Remote MCP Bridge Controller (FastMCP / mcp-kotlin-sdk over wss://) ---
+    private var mcpTransport: McpWebSocketTransport? = null
+    private var pendingMcpDecision: CompletableDeferred<Boolean>? = null
+    private var mcpReconnectJob: Job? = null
+    private var mcpReconnectAttempt: Int = 0
+    private var mcpManualDisconnect: Boolean = true
+    private var mcpAutoPausedByBackground: Boolean = false
+
+    private fun updateMcpConfig(transform: (McpBridgeConfig) -> McpBridgeConfig) {
+        _uiState.update { state ->
+            val updated = transform(state.mcpBridge.config)
+            McpBridgeVault.save(getApplication(), updated)
+            state.copy(mcpBridge = state.mcpBridge.copy(config = updated))
+        }
+    }
+
+    fun updateMcpEndpoint(url: String) = updateMcpConfig { it.copy(endpointUrl = url) }
+    fun setMcpAutoAllowRead(enabled: Boolean) = updateMcpConfig { it.copy(autoAllowReadTools = enabled) }
+    fun setMcpAlwaysAskWrite(enabled: Boolean) = updateMcpConfig { it.copy(alwaysAskWriteActions = enabled) }
+    fun setMcpVaultMasking(enabled: Boolean) = updateMcpConfig { it.copy(vaultMaskingEnabled = enabled) }
+    fun setMcpAllowBackground(enabled: Boolean) = updateMcpConfig { it.copy(allowBackgroundBridge = enabled) }
+
+    fun setMcpShowLiveOverlay(show: Boolean) {
+        _uiState.update { it.copy(mcpBridge = it.mcpBridge.copy(showLiveOverlay = show)) }
+    }
+
+    fun rotateMcpToken() {
+        disconnectMcpBridge(reason = "Token rotated — reconnect server with new token")
+        val fresh = McpBridgeVault.rotateToken(getApplication(), _uiState.value.mcpBridge.config)
+        _uiState.update {
+            it.copy(
+                mcpBridge = it.mcpBridge.copy(
+                    config = fresh,
+                    status = McpConnectionStatus.OFFLINE,
+                    statusDetail = "New pairing token generated. Copy it into your server config."
+                ),
+                snackbarMessage = "MCP pairing token rotated"
+            )
+        }
+    }
+
+    private fun scheduleMcpReconnect(reason: String) {
+        if (mcpManualDisconnect) return
+        val endpoint = _uiState.value.mcpBridge.config.endpointUrl
+        if (endpoint.isBlank()) return
+        val delayMs = McpBridgeLogic.nextReconnectDelayMs(mcpReconnectAttempt)
+        mcpReconnectAttempt = (mcpReconnectAttempt + 1).coerceAtMost(5)
+        mcpReconnectJob?.cancel()
+        mcpReconnectJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    mcpBridge = it.mcpBridge.copy(
+                        status = McpConnectionStatus.ERROR,
+                        statusDetail = "$reason · retrying in ${delayMs / 1000}s…"
+                    )
+                )
+            }
+            delay(delayMs)
+            if (!mcpManualDisconnect) {
+                connectMcpBridge(endpoint, isAutoReconnect = true)
+            }
+        }
+    }
+
+    fun connectMcpBridge(
+        rawEndpoint: String = _uiState.value.mcpBridge.config.endpointUrl,
+        isAutoReconnect: Boolean = false
+    ) {
+        val parsed = McpBridgeLogic.normalizeAndValidateEndpoint(rawEndpoint)
+        if (parsed.isFailure) {
+            val msg = parsed.exceptionOrNull()?.message ?: "Invalid server URL."
+            mcpManualDisconnect = true
+            mcpReconnectJob?.cancel()
+            _uiState.update {
+                it.copy(
+                    mcpBridge = it.mcpBridge.copy(
+                        status = McpConnectionStatus.ERROR,
+                        statusDetail = msg
+                    )
+                )
+            }
+            return
+        }
+        val endpoint = parsed.getOrThrow()
+        mcpManualDisconnect = false
+        mcpReconnectJob?.cancel()
+        if (!isAutoReconnect) {
+            mcpReconnectAttempt = 0
+            updateMcpConfig { it.copy(endpointUrl = rawEndpoint.trim()) }
+        }
+        val old = mcpTransport
+        mcpTransport = null
+        old?.close("Reconnecting")
+        pendingMcpDecision?.complete(false)
+        pendingMcpDecision = null
+        mcpAutoPausedByBackground = false
+
+        _uiState.update {
+            it.copy(
+                mcpBridge = it.mcpBridge.copy(
+                    status = McpConnectionStatus.CONNECTING,
+                    statusDetail = "Connecting to ${endpoint.host}…",
+                    pendingApproval = null,
+                    showLiveOverlay = true
+                )
+            )
+        }
+
+        val token = _uiState.value.mcpBridge.config.token
+        lateinit var transport: McpWebSocketTransport
+        transport = McpWebSocketTransport(
+            endpoint = endpoint,
+            bearerToken = token,
+            onOpen = {
+                viewModelScope.launch(Dispatchers.Main) {
+                    if (mcpTransport !== transport) return@launch
+                    mcpReconnectAttempt = 0
+                    _uiState.update {
+                        it.copy(
+                            mcpBridge = it.mcpBridge.copy(
+                                status = McpConnectionStatus.ONLINE,
+                                statusDetail = "Connected to ${endpoint.host}"
+                            )
+                        )
+                    }
+                }
+            },
+            onMessage = { raw ->
+                viewModelScope.launch {
+                    if (mcpTransport !== transport) return@launch
+                    handleIncomingMcpMessage(raw)
+                }
+            },
+            onClosed = { reason ->
+                viewModelScope.launch(Dispatchers.Main) {
+                    if (mcpTransport !== transport) return@launch
+                    pendingMcpDecision?.complete(false)
+                    pendingMcpDecision = null
+                    mcpTransport = null
+                    if (mcpManualDisconnect) {
+                        _uiState.update {
+                            it.copy(
+                                mcpBridge = it.mcpBridge.copy(
+                                    status = McpConnectionStatus.OFFLINE,
+                                    statusDetail = reason,
+                                    pendingApproval = null
+                                )
+                            )
+                        }
+                    } else {
+                        scheduleMcpReconnect(reason)
+                    }
+                }
+            },
+            onFailure = { err ->
+                viewModelScope.launch(Dispatchers.Main) {
+                    if (mcpTransport !== transport) return@launch
+                    pendingMcpDecision?.complete(false)
+                    pendingMcpDecision = null
+                    mcpTransport = null
+                    if (mcpManualDisconnect) {
+                        _uiState.update {
+                            it.copy(
+                                mcpBridge = it.mcpBridge.copy(
+                                    status = McpConnectionStatus.ERROR,
+                                    statusDetail = err,
+                                    pendingApproval = null
+                                )
+                            )
+                        }
+                    } else {
+                        scheduleMcpReconnect(err)
+                    }
+                }
+            }
+        )
+        mcpTransport = transport
+        transport.connect()
+    }
+
+    fun disconnectMcpBridge(reason: String = "Disconnected by user") {
+        mcpManualDisconnect = true
+        mcpReconnectAttempt = 0
+        mcpReconnectJob?.cancel()
+        mcpReconnectJob = null
+        mcpAutoPausedByBackground = false
+        pendingMcpDecision?.complete(false)
+        pendingMcpDecision = null
+        val t = mcpTransport
+        mcpTransport = null
+        if (t != null) {
+            t.close(reason)
+        }
+        _uiState.update {
+            it.copy(
+                mcpBridge = it.mcpBridge.copy(
+                    status = McpConnectionStatus.OFFLINE,
+                    statusDetail = reason,
+                    pendingApproval = null
+                )
+            )
+        }
+    }
+
+    fun toggleMcpPause() {
+        val current = _uiState.value.mcpBridge.status
+        if (current == McpConnectionStatus.ONLINE) {
+            mcpAutoPausedByBackground = false
+            pendingMcpDecision?.complete(false)
+            pendingMcpDecision = null
+            _uiState.update {
+                it.copy(
+                    mcpBridge = it.mcpBridge.copy(
+                        status = McpConnectionStatus.PAUSED,
+                        statusDetail = "Paused — remote commands blocked",
+                        pendingApproval = null
+                    )
+                )
+            }
+        } else if (current == McpConnectionStatus.PAUSED) {
+            mcpAutoPausedByBackground = false
+            _uiState.update {
+                it.copy(
+                    mcpBridge = it.mcpBridge.copy(
+                        status = McpConnectionStatus.ONLINE,
+                        statusDetail = "Resumed"
+                    )
+                )
+            }
+        }
+    }
+
+    fun takeControlFromMcp() {
+        pendingMcpDecision?.complete(false)
+        pendingMcpDecision = null
+        val current = _uiState.value.mcpBridge.status
+        val nextStatus = if (current == McpConnectionStatus.ONLINE || current == McpConnectionStatus.CONNECTING) {
+            McpConnectionStatus.PAUSED
+        } else {
+            current
+        }
+        _uiState.update {
+            it.copy(
+                mcpBridge = it.mcpBridge.copy(
+                    status = nextStatus,
+                    statusDetail = "Manual control active",
+                    pendingApproval = null
+                ),
+                snackbarMessage = "You now have control of Pip Pip"
+            )
+        }
+    }
+
+    fun approvePendingMcpAction() {
+        pendingMcpDecision?.complete(true)
+    }
+
+    fun denyPendingMcpAction() {
+        pendingMcpDecision?.complete(false)
+    }
+
+    fun clearMcpActivityLog() {
+        _uiState.update {
+            it.copy(mcpBridge = it.mcpBridge.copy(activityLog = emptyList()))
+        }
+    }
+
+    fun onAppBackgroundChanged(inBackground: Boolean) {
+        val bridge = _uiState.value.mcpBridge
+        if (inBackground && !bridge.config.allowBackgroundBridge && bridge.status == McpConnectionStatus.ONLINE) {
+            mcpAutoPausedByBackground = true
+            pendingMcpDecision?.complete(false)
+            pendingMcpDecision = null
+            _uiState.update {
+                it.copy(
+                    mcpBridge = it.mcpBridge.copy(
+                        status = McpConnectionStatus.PAUSED,
+                        statusDetail = "Auto-paused in background",
+                        pendingApproval = null
+                    )
+                )
+            }
+        } else if (!inBackground && mcpAutoPausedByBackground && bridge.status == McpConnectionStatus.PAUSED) {
+            mcpAutoPausedByBackground = false
+            _uiState.update {
+                it.copy(
+                    mcpBridge = it.mcpBridge.copy(
+                        status = McpConnectionStatus.ONLINE,
+                        statusDetail = "Active in foreground"
+                    )
+                )
+            }
+        }
+    }
+
+    private fun recordMcpActivity(tool: String, host: String, summary: String, status: McpActivityStatus): String {
+        val entry = McpActivityEntry(
+            toolName = tool,
+            host = host.ifBlank { "active tab" },
+            summary = summary,
+            status = status
+        )
+        _uiState.update { state ->
+            val updated = (listOf(entry) + state.mcpBridge.activityLog).take(McpBridgeLogic.MAX_LOG_ENTRIES)
+            state.copy(mcpBridge = state.mcpBridge.copy(activityLog = updated))
+        }
+        return entry.id
+    }
+
+    private fun updateMcpActivityStatus(entryId: String, status: McpActivityStatus, summary: String? = null) {
+        _uiState.update { state ->
+            val updated = state.mcpBridge.activityLog.map { entry ->
+                if (entry.id == entryId) {
+                    entry.copy(status = status, summary = summary ?: entry.summary)
+                } else {
+                    entry
+                }
+            }
+            state.copy(mcpBridge = state.mcpBridge.copy(activityLog = updated))
+        }
+    }
+
+    private suspend fun handleIncomingMcpMessage(raw: String) {
+        val transport = mcpTransport ?: return
+        val json = runCatching { JSONObject(raw) }.getOrNull() ?: return
+        val id = if (json.has("id") && !json.isNull("id")) json.opt("id") else null
+        val method = json.optString("method").trim()
+        if (method.isEmpty()) return
+
+        // Standard MCP lifecycle & discovery methods
+        if (method == "notifications/initialized") return
+        if (method == "initialize") {
+            val reqVersion = json.optJSONObject("params")?.optString("protocolVersion")?.ifBlank { null }
+                ?: "2024-11-05"
+            transport.sendText(
+                McpBridgeLogic.buildJsonRpcResult(id, McpBridgeLogic.buildInitializeResult(reqVersion))
+            )
+            return
+        }
+        if (method == "tools/list") {
+            transport.sendText(
+                McpBridgeLogic.buildJsonRpcResult(id, McpBridgeLogic.buildToolsListResult())
+            )
+            return
+        }
+
+        val toolName: String
+        val args: JSONObject
+        if (method == "tools/call") {
+            val params = json.optJSONObject("params") ?: JSONObject()
+            toolName = params.optString("name").trim().lowercase()
+            args = params.optJSONObject("arguments") ?: JSONObject()
+        } else {
+            toolName = method.lowercase()
+            args = json.optJSONObject("params") ?: JSONObject()
+        }
+
+        if (toolName == "ping") {
+            transport.sendText(McpBridgeLogic.buildJsonRpcResult(id, JSONObject().put("ok", true).put("client", "pip-pip")))
+            return
+        }
+
+        val state = _uiState.value
+        val activeUrl = state.activeTab.url
+        val activeHost = McpBridgeLogic.extractHostLabel(activeUrl)
+        val targetUrl = args.optString("url").trim()
+        val effectiveHost = if (toolName == "open_url" || toolName == "navigate") {
+            McpBridgeLogic.extractHostLabel(targetUrl)
+        } else {
+            activeHost
+        }
+
+        // Reject unsafe navigation schemes BEFORE prompting the user for approval
+        if ((toolName == "open_url" || toolName == "navigate") && !McpBridgeLogic.isSafeNavigationUrl(targetUrl)) {
+            recordMcpActivity(toolName, effectiveHost, "unsafe URL", McpActivityStatus.BLOCKED)
+            transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32602, "Only http:// and https:// URLs are allowed."))
+            return
+        }
+
+        if (state.mcpBridge.status == McpConnectionStatus.PAUSED) {
+            recordMcpActivity(toolName, effectiveHost, "paused", McpActivityStatus.BLOCKED)
+            transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32001, "Bridge is paused by user."))
+            return
+        }
+
+        // Enforce "Never Run Agent Here" domain blocklist on both active and target URLs
+        val blocked = AgentWorkflowTools.isDomainBlockedByUser(activeUrl, state.settings.agentBlockedDomains) ||
+            (targetUrl.isNotEmpty() && AgentWorkflowTools.isDomainBlockedByUser(targetUrl, state.settings.agentBlockedDomains))
+        if (blocked && toolName != "list_tabs" && toolName != "get_active_tab") {
+            recordMcpActivity(toolName, effectiveHost, "blocked domain", McpActivityStatus.BLOCKED)
+            transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32002, "Blocked by user domain policy on $effectiveHost."))
+            return
+        }
+
+        val kind = McpBridgeLogic.classifyTool(toolName)
+        val needsApproval = when (kind) {
+            McpToolKind.READ -> !state.mcpBridge.config.autoAllowReadTools
+            McpToolKind.WRITE -> state.mcpBridge.config.alwaysAskWriteActions
+        }
+
+        val rawTextArg = args.optString("text", "").ifBlank { args.optString("value", "") }.ifBlank { args.optString("key", "") }
+        val labelArg = args.optString("expectedLabel", args.optString("label", ""))
+        val logId = recordMcpActivity(
+            tool = toolName,
+            host = effectiveHost,
+            summary = if (needsApproval) "waiting approval" else "running",
+            status = if (needsApproval) McpActivityStatus.WAITING_APPROVAL else McpActivityStatus.OK
+        )
+
+        if (needsApproval) {
+            val safePreview = if (state.mcpBridge.config.vaultMaskingEnabled) {
+                AgentAutofillLogic.redactVaultSecrets(rawTextArg, state.autofillProfile)
+            } else {
+                rawTextArg
+            }
+            val desc = McpBridgeLogic.buildApprovalDescription(
+                toolName = toolName,
+                targetHost = effectiveHost,
+                expectedLabel = labelArg,
+                url = targetUrl,
+                maskedText = safePreview
+            )
+            val decision = CompletableDeferred<Boolean>()
+            pendingMcpDecision?.complete(false)
+            pendingMcpDecision = decision
+            _uiState.update {
+                it.copy(
+                    mcpBridge = it.mcpBridge.copy(
+                        pendingApproval = PendingMcpApproval(
+                            requestId = id?.toString() ?: logId,
+                            toolName = toolName,
+                            targetHost = effectiveHost,
+                            description = desc
+                        ),
+                        showLiveOverlay = true
+                    )
+                )
+            }
+            val approved = withTimeoutOrNull(90_000L) { decision.await() } ?: false
+            if (pendingMcpDecision === decision) pendingMcpDecision = null
+            _uiState.update {
+                it.copy(mcpBridge = it.mcpBridge.copy(pendingApproval = null))
+            }
+            if (!approved) {
+                updateMcpActivityStatus(logId, McpActivityStatus.DENIED, "denied by user")
+                transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32003, "User denied action."))
+                return
+            }
+        }
+
+        executeMcpTool(
+            id = id,
+            logId = logId,
+            toolName = toolName,
+            args = args,
+            host = effectiveHost,
+            approvedByUser = needsApproval,
+            transport = transport
+        )
+    }
+
+    private suspend fun executeMcpTool(
+        id: Any?,
+        logId: String,
+        toolName: String,
+        args: JSONObject,
+        host: String,
+        approvedByUser: Boolean,
+        transport: McpWebSocketTransport
+    ) {
+        val state = _uiState.value
+        val maskSecrets = state.mcpBridge.config.vaultMaskingEnabled
+        val profile = state.autofillProfile
+        fun redact(s: String): String = if (maskSecrets) AgentAutofillLogic.redactVaultSecrets(s, profile) else s
+
+        val session = getActiveSession()
+        when (toolName) {
+            "get_active_tab" -> {
+                val tab = state.activeTab
+                val res = JSONObject()
+                    .put("id", tab.id)
+                    .put("url", tab.url)
+                    .put("title", redact(tab.title))
+                    .put("isLoading", tab.isLoading)
+                updateMcpActivityStatus(logId, McpActivityStatus.OK, "active tab")
+                transport.sendText(McpBridgeLogic.buildJsonRpcResult(id, res))
+            }
+            "list_tabs" -> {
+                val arr = JSONArray()
+                state.tabs.forEach { t ->
+                    arr.put(
+                        JSONObject()
+                            .put("id", t.id)
+                            .put("url", t.url)
+                            .put("title", redact(t.title))
+                            .put("active", t.id == state.activeTabId)
+                    )
+                }
+                updateMcpActivityStatus(logId, McpActivityStatus.OK, "${state.tabs.size} tabs")
+                transport.sendText(McpBridgeLogic.buildJsonRpcResult(id, JSONObject().put("tabs", arr)))
+            }
+            "open_url", "navigate" -> {
+                val url = args.optString("url").trim()
+                if (!McpBridgeLogic.isSafeNavigationUrl(url)) {
+                    updateMcpActivityStatus(logId, McpActivityStatus.ERROR, "unsafe URL")
+                    transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32602, "Only http:// and https:// URLs are allowed."))
+                    return
+                }
+                withContext(Dispatchers.Main) { navigate(url) }
+                updateMcpActivityStatus(logId, McpActivityStatus.OK, "opened")
+                transport.sendText(McpBridgeLogic.buildJsonRpcResult(id, JSONObject().put("ok", true).put("url", url)))
+            }
+            "snapshot" -> {
+                if (session == null) {
+                    updateMcpActivityStatus(logId, McpActivityStatus.ERROR, "no web tab")
+                    transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32004, "No active web tab."))
+                    return
+                }
+                val snap = AgentGeckoBridge.takeSnapshot(session)
+                if (snap == null) {
+                    updateMcpActivityStatus(logId, McpActivityStatus.ERROR, "bridge timeout")
+                    transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32005, "Failed to capture DOM snapshot."))
+                    return
+                }
+                val res = JSONObject()
+                    .put("snapshotId", snap.snapshotId)
+                    .put("url", snap.url)
+                    .put("title", redact(snap.title))
+                    .put("captchaDetected", snap.captchaDetected)
+                    .put("elementCount", snap.elements.size)
+                    .put("compactDom", redact(snap.toCompactRefText(maxTextChars = 1200)))
+                updateMcpActivityStatus(logId, McpActivityStatus.OK, "${snap.elements.size} fields")
+                transport.sendText(McpBridgeLogic.buildJsonRpcResult(id, res))
+            }
+            "read_page" -> {
+                if (session == null) {
+                    updateMcpActivityStatus(logId, McpActivityStatus.ERROR, "no web tab")
+                    transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32004, "No active web tab."))
+                    return
+                }
+                val page = AgentGeckoBridge.readPageClean(session)
+                if (page == null) {
+                    updateMcpActivityStatus(logId, McpActivityStatus.ERROR, "unreadable")
+                    transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32005, "Page text unavailable."))
+                    return
+                }
+                val safeText = redact(page.text.take(6000))
+                val res = JSONObject()
+                    .put("url", page.url)
+                    .put("title", redact(page.title))
+                    .put("chars", safeText.length)
+                    .put("text", safeText)
+                updateMcpActivityStatus(logId, McpActivityStatus.OK, "${safeText.length} chars")
+                transport.sendText(McpBridgeLogic.buildJsonRpcResult(id, res))
+            }
+            "extract_tables" -> {
+                if (session == null) {
+                    updateMcpActivityStatus(logId, McpActivityStatus.ERROR, "no web tab")
+                    transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32004, "No active web tab."))
+                    return
+                }
+                val table = AgentGeckoBridge.extractTables(session)
+                if (table == null) {
+                    updateMcpActivityStatus(logId, McpActivityStatus.OK, "no table")
+                    transport.sendText(McpBridgeLogic.buildJsonRpcResult(id, JSONObject().put("found", false)))
+                    return
+                }
+                val csv = redact(AgentWorkflowTools.toCsv(table))
+                updateMcpActivityStatus(logId, McpActivityStatus.OK, "${table.totalRows} rows")
+                transport.sendText(
+                    McpBridgeLogic.buildJsonRpcResult(
+                        id,
+                        JSONObject()
+                            .put("found", true)
+                            .put("title", redact(table.title))
+                            .put("rows", table.totalRows)
+                            .put("csv", csv)
+                    )
+                )
+            }
+            "click", "click_element", "submit_form" -> {
+                if (session == null) {
+                    updateMcpActivityStatus(logId, McpActivityStatus.ERROR, "no web tab")
+                    transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32004, "No active web tab."))
+                    return
+                }
+                val snapId = args.optLong("snapshotId", 0L)
+                val targetId = args.optInt("targetId", -1)
+                val expected = args.optString("expectedLabel", args.optString("label", ""))
+                val status = AgentGeckoBridge.clickElementGuarded(session, snapId, targetId, expected)
+                val ok = status is DomActionStatus.Success
+                updateMcpActivityStatus(logId, if (ok) McpActivityStatus.OK else McpActivityStatus.ERROR, if (ok) "clicked" else status.toString().take(24))
+                transport.sendText(McpBridgeLogic.buildJsonRpcResult(id, JSONObject().put("ok", ok).put("status", if (ok) "OK" else status.toString().take(60))))
+            }
+            "type", "type_text" -> {
+                if (session == null) {
+                    updateMcpActivityStatus(logId, McpActivityStatus.ERROR, "no web tab")
+                    transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32004, "No active web tab."))
+                    return
+                }
+                val rawText = args.optString("text", "")
+                val resolution = AgentAutofillLogic.resolveVaultPlaceholders(rawText, state.activeTab.url, profile)
+                if (resolution is AgentAutofillLogic.VaultResolution.Blocked) {
+                    updateMcpActivityStatus(logId, McpActivityStatus.BLOCKED, "vault scope")
+                    transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32006, resolution.reason))
+                    return
+                }
+                val resolved = resolution as AgentAutofillLogic.VaultResolution.Resolved
+                val status = AgentGeckoBridge.typeIntoElementGuarded(
+                    session = session,
+                    snapshotId = args.optLong("snapshotId", 0L),
+                    targetId = args.optInt("targetId", -1),
+                    text = resolved.valueToType,
+                    expectedLabel = args.optString("expectedLabel", args.optString("label", ""))
+                )
+                val ok = status is DomActionStatus.Success
+                val summary = if (resolved.keysUsed.isNotEmpty()) "vault ref" else if (ok) "typed" else "failed"
+                updateMcpActivityStatus(logId, if (ok) McpActivityStatus.OK else McpActivityStatus.ERROR, summary)
+                transport.sendText(McpBridgeLogic.buildJsonRpcResult(id, JSONObject().put("ok", ok).put("masked", resolved.displayMasked)))
+            }
+            "select", "select_option" -> {
+                if (session == null) {
+                    updateMcpActivityStatus(logId, McpActivityStatus.ERROR, "no web tab")
+                    transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32004, "No active web tab."))
+                    return
+                }
+                val status = AgentGeckoBridge.selectOptionGuarded(
+                    session = session,
+                    snapshotId = args.optLong("snapshotId", 0L),
+                    targetId = args.optInt("targetId", -1),
+                    valueOrLabel = args.optString("value", args.optString("text", "")),
+                    expectedLabel = args.optString("expectedLabel", args.optString("label", ""))
+                )
+                val ok = status is DomActionStatus.Success
+                updateMcpActivityStatus(logId, if (ok) McpActivityStatus.OK else McpActivityStatus.ERROR, if (ok) "selected" else "failed")
+                transport.sendText(McpBridgeLogic.buildJsonRpcResult(id, JSONObject().put("ok", ok)))
+            }
+            "press_key" -> {
+                if (session == null) {
+                    updateMcpActivityStatus(logId, McpActivityStatus.ERROR, "no web tab")
+                    transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32004, "No active web tab."))
+                    return
+                }
+                val status = AgentGeckoBridge.pressKey(session, args.optString("key", "Enter"), allowApprovedSubmit = approvedByUser)
+                val ok = status is DomActionStatus.Success
+                updateMcpActivityStatus(logId, if (ok) McpActivityStatus.OK else McpActivityStatus.ERROR, if (ok) "key sent" else "blocked")
+                transport.sendText(McpBridgeLogic.buildJsonRpcResult(id, JSONObject().put("ok", ok)))
+            }
+            "scroll" -> {
+                if (session == null) {
+                    updateMcpActivityStatus(logId, McpActivityStatus.ERROR, "no web tab")
+                    transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32004, "No active web tab."))
+                    return
+                }
+                val ok = AgentGeckoBridge.scrollPage(session, args.optString("direction", "down"))
+                updateMcpActivityStatus(logId, if (ok) McpActivityStatus.OK else McpActivityStatus.ERROR, "scrolled")
+                transport.sendText(McpBridgeLogic.buildJsonRpcResult(id, JSONObject().put("ok", ok)))
+            }
+            "capture_screenshot" -> {
+                if (session == null) {
+                    updateMcpActivityStatus(logId, McpActivityStatus.ERROR, "no web tab")
+                    transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32004, "No active web tab."))
+                    return
+                }
+                val scale = args.optDouble("scale", 0.5).let { if (it.isNaN()) 0.5f else it.toFloat().coerceIn(0.25f, 0.85f) }
+                val jpegB64 = GeckoEngine.captureViewportJpegBase64(session, scale = scale, jpegQuality = 62)
+                if (jpegB64.isNullOrBlank()) {
+                    updateMcpActivityStatus(logId, McpActivityStatus.ERROR, "capture failed")
+                    transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32005, "Could not capture viewport screenshot."))
+                    return
+                }
+                updateMcpActivityStatus(logId, McpActivityStatus.OK, "screenshot sent")
+                transport.sendText(
+                    McpBridgeLogic.buildJsonRpcResult(
+                        id,
+                        JSONObject()
+                            .put("mimeType", "image/jpeg")
+                            .put("url", state.activeTab.url)
+                            .put("dataBase64", jpegB64)
+                    )
+                )
+            }
+            else -> {
+                updateMcpActivityStatus(logId, McpActivityStatus.ERROR, "unknown tool")
+                transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32601, "Unsupported tool: $toolName"))
+            }
+        }
+    }
+
     override fun onCleared() {
+        mcpManualDisconnect = true
+        mcpReconnectJob?.cancel()
+        mcpReconnectJob = null
+        pendingMcpDecision?.complete(false)
+        pendingMcpDecision = null
+        mcpTransport?.close("App closed")
+        mcpTransport = null
         agentJob?.cancel()
         handoverWatchJob?.cancel()
         activeBgSessions.forEach { GeckoEngine.detachSession(it) }

@@ -89,9 +89,12 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.BrowserTab
 import com.example.data.InternalUrls
+import com.example.mcp.McpConnectionStatus
 import com.example.ui.theme.ChromeBlueContainer
+import com.example.ui.theme.MintGreen
 import com.example.ui.theme.SafeGreen
 import com.example.ui.theme.ShieldRed
+import com.example.ui.theme.WarningAmber
 
 /**
  * Lemur-style two-row browser chrome:
@@ -134,6 +137,8 @@ fun BrowserToolbar(
     onOpenFindInPage: () -> Unit,
     onSharePage: () -> Unit,
     onOpenInChromeTab: () -> Unit,
+    mcpStatus: McpConnectionStatus = McpConnectionStatus.OFFLINE,
+    onOpenMcpBridge: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var omniboxText by remember { mutableStateOf(displayUrl(tab.url)) }
@@ -355,6 +360,33 @@ fun BrowserToolbar(
                                             }
                                         }
                                 )
+                            }
+
+                            if (!isFocused && (mcpStatus == McpConnectionStatus.ONLINE || mcpStatus == McpConnectionStatus.PAUSED)) {
+                                val badgeColor = if (mcpStatus == McpConnectionStatus.ONLINE) MintGreen else WarningAmber
+                                Box(
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(badgeColor.copy(alpha = 0.2f))
+                                        .border(1.dp, badgeColor.copy(alpha = 0.6f), RoundedCornerShape(999.dp))
+                                        .clickable(onClick = onOpenMcpBridge)
+                                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                                        .testTag("toolbar_mcp_live_badge"),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = stringResource(
+                                            if (mcpStatus == McpConnectionStatus.ONLINE) R.string.mcp_live_badge else R.string.mcp_paused_badge
+                                        ),
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 10.sp
+                                        ),
+                                        color = badgeColor,
+                                        maxLines = 1
+                                    )
+                                }
                             }
 
                             if (isFocused && omniboxText.isNotEmpty()) {

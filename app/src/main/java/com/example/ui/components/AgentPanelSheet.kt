@@ -120,11 +120,38 @@ import com.example.ui.theme.SafeGreen
 import com.example.ui.theme.ShieldRed
 import com.example.ui.theme.WarningAmber
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.speech.tts.TextToSpeech
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.BookmarkAdd
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.TableChart
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.platform.LocalContext
+import com.example.agent.AgentAuditEntry
+import com.example.agent.AgentRecipe
+import com.example.agent.AgentWorkflowTools
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
 data class AgentChatMessage(
     val id: String = java.util.UUID.randomUUID().toString(),
     val role: String, // user | agent | system | safety
     val text: String,
-    val badge: String = ""
+    val badge: String = "",
+    val csvData: String = "",
+    val csvTitle: String = ""
 )
 
 data class PendingAgentApproval(
@@ -157,6 +184,8 @@ fun AgentPanelOverlay(
     selectedMode: AgentExecutionMode = AgentExecutionMode.AUTO,
     bgAgentTabs: List<BgAgentTabProgress> = emptyList(),
     researchSources: List<ResearchSource> = emptyList(),
+    recipes: List<AgentRecipe> = AgentWorkflowTools.DEFAULT_RECIPES,
+    auditLog: List<AgentAuditEntry> = emptyList(),
     onSelectMode: (AgentExecutionMode) -> Unit = {},
     onOpenSourceUrl: (String) -> Unit = {},
     onRunGoal: (String) -> Unit,
@@ -168,7 +197,11 @@ fun AgentPanelOverlay(
     onDenyPending: () -> Unit,
     onQuickSnapshot: () -> Unit,
     onQuickReadPage: () -> Unit = {},
+    onQuickExtractTable: () -> Unit = {},
     onQuickScroll: (String) -> Unit,
+    onSaveRecipe: (title: String, prompt: String, mode: AgentExecutionMode) -> Unit = { _, _, _ -> },
+    onDeleteRecipe: (String) -> Unit = {},
+    onClearAuditLog: () -> Unit = {},
     onOpenKeys: () -> Unit = {},
     onOpenAutofill: () -> Unit = {},
     onClose: () -> Unit,
@@ -180,6 +213,49 @@ fun AgentPanelOverlay(
     var detent by remember { mutableStateOf(AgentSheetDetent.COMPACT) }
     var inputFocused by remember { mutableStateOf(false) }
     var dragAccumulator by remember { mutableFloatStateOf(0f) }
+    var showAuditDialog by remember { mutableStateOf(false) }
+    var showAddRecipeDialog by remember { mutableStateOf(false) }
+    var speakingMessageId by remember { mutableStateOf<String?>(null) }
+    var ttsReady by remember { mutableStateOf(false) }
+
+    val context = LocalContext.current
+    var ttsInstance by remember { mutableStateOf<TextToSpeech?>(null) }
+    DisposableEffect(context) {
+        val engine = TextToSpeech(context) { status ->
+            ttsReady = status == TextToSpeech.SUCCESS
+        }
+        ttsInstance = engine
+        onDispose {
+            runCatching {
+                engine.stop()
+                engine.shutdown()
+            }
+            ttsInstance = null
+        }
+    }
+
+    fun toggleSpeak(msg: AgentChatMessage) {
+        val engine = ttsInstance ?: return
+        if (speakingMessageId == msg.id) {
+            runCatching { engine.stop() }
+            speakingMessageId = null
+            return
+        }
+        if (!ttsReady) return
+        val locale = if (AgentWorkflowTools.looksBengali(msg.text)) {
+            Locale.forLanguageTag("bn-BD")
+        } else {
+            Locale.US
+        }
+        runCatching {
+            val langRes = engine.setLanguage(locale)
+            if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                engine.setLanguage(Locale.US)
+            }
+            engine.speak(msg.text.take(1500), TextToSpeech.QUEUE_FLUSH, null, msg.id)
+            speakingMessageId = msg.id
+        }
+    }
 
     val voicePrompt = stringResource(R.string.agent_voice_prompt)
     val voiceUnavailable = stringResource(R.string.agent_voice_unavailable)
@@ -438,6 +514,17 @@ fun AgentPanelOverlay(
                         }
                     } else if (detent != AgentSheetDetent.MINIMIZED) {
                         IconButton(
+                            onClick = { showAuditDialog = true },
+                            modifier = Modifier.testTag("agent_audit_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.History,
+                                contentDescription = "Agent run history",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                        IconButton(
                             onClick = onOpenAutofill,
                             modifier = Modifier.testTag("agent_autofill_button")
                         ) {
@@ -567,6 +654,18 @@ fun AgentPanelOverlay(
                                 icon = Icons.AutoMirrored.Filled.Article,
                                 onClick = onQuickReadPage,
                                 testTag = "agent_read_page_chip"
+                            )
+                            CompactToolPill(
+                                label = "Table",
+                                icon = Icons.Default.TableChart,
+                                onClick = onQuickExtractTable,
+                                testTag = "agent_extract_table_chip"
+                            )
+                            CompactToolPill(
+                                label = "Recipe",
+                                icon = Icons.Default.BookmarkAdd,
+                                onClick = { showAddRecipeDialog = true },
+                                testTag = "agent_add_recipe_chip"
                             )
                             CompactToolPill(
                                 label = "Up",
@@ -836,15 +935,44 @@ fun AgentPanelOverlay(
                             if (messages.isEmpty()) {
                                 item {
                                     AgentEmptyWelcomeCard(
-                                        onPickStarter = { starter ->
-                                            if (!isRunning) onRunGoal(starter)
+                                        recipes = recipes,
+                                        onPickRecipe = { recipe ->
+                                            if (!isRunning) {
+                                                onSelectMode(recipe.mode)
+                                                onRunGoal(recipe.prompt)
+                                            }
                                         },
+                                        onDeleteRecipe = onDeleteRecipe,
+                                        onAddRecipe = { showAddRecipeDialog = true },
                                         onOpenKeys = onOpenKeys
                                     )
                                 }
                             } else {
                                 items(messages, key = { it.id }) { msg ->
-                                    AgentMessageBubble(msg = msg)
+                                    AgentMessageBubble(
+                                        msg = msg,
+                                        isSpeaking = speakingMessageId == msg.id,
+                                        onToggleSpeak = if (msg.role == "agent") { { toggleSpeak(msg) } } else null,
+                                        onCopyCsv = if (msg.csvData.isNotBlank()) {
+                                            {
+                                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                                cm?.setPrimaryClip(ClipData.newPlainText(msg.csvTitle.ifBlank { "table.csv" }, msg.csvData))
+                                                voiceNotice = "CSV copied to clipboard"
+                                            }
+                                        } else null,
+                                        onShareCsv = if (msg.csvData.isNotBlank()) {
+                                            {
+                                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                                    type = "text/csv"
+                                                    putExtra(Intent.EXTRA_SUBJECT, msg.csvTitle.ifBlank { "Pip Pip Table Export" })
+                                                    putExtra(Intent.EXTRA_TEXT, msg.csvData)
+                                                }
+                                                runCatching {
+                                                    context.startActivity(Intent.createChooser(shareIntent, "Share CSV"))
+                                                }
+                                            }
+                                        } else null
+                                    )
                                 }
                             }
                         }
@@ -1108,6 +1236,30 @@ fun AgentPanelOverlay(
             }
         }
     }
+
+    if (showAuditDialog) {
+        AgentAuditHistoryDialog(
+            entries = auditLog,
+            onClear = onClearAuditLog,
+            onRerun = { goal ->
+                showAuditDialog = false
+                if (!isRunning) onRunGoal(goal)
+            },
+            onDismiss = { showAuditDialog = false }
+        )
+    }
+
+    if (showAddRecipeDialog) {
+        AddAgentRecipeDialog(
+            initialPrompt = inputText,
+            initialMode = selectedMode,
+            onSave = { title, prompt, mode ->
+                onSaveRecipe(title, prompt, mode)
+                showAddRecipeDialog = false
+            },
+            onDismiss = { showAddRecipeDialog = false }
+        )
+    }
 }
 
 @Composable
@@ -1228,7 +1380,10 @@ private fun CompactToolPill(
 
 @Composable
 private fun AgentEmptyWelcomeCard(
-    onPickStarter: (String) -> Unit,
+    recipes: List<AgentRecipe>,
+    onPickRecipe: (AgentRecipe) -> Unit,
+    onDeleteRecipe: (String) -> Unit,
+    onAddRecipe: () -> Unit,
     onOpenKeys: () -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1256,7 +1411,7 @@ private fun AgentEmptyWelcomeCard(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "Research uses 0 extra tabs. Passwords, OTPs & cards are never touched. Tap the key icon for Gemini, Groq & OpenRouter fallback.",
+                        text = "Research uses 0 extra tabs. Passwords, OTPs & cards are never touched. Use saved recipes below or extract tables to CSV.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1276,26 +1431,64 @@ private fun AgentEmptyWelcomeCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            listOf(
-                "Compare top budget phones",
-                "Latest tech news summary",
-                "Summarize this page"
-            ).forEach { starter ->
+            recipes.forEach { recipe ->
                 Surface(
-                    onClick = { onPickStarter(starter) },
+                    onClick = { onPickRecipe(recipe) },
                     shape = RoundedCornerShape(16.dp),
                     color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
                     border = BorderStroke(0.7.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
-                    modifier = Modifier.minimumInteractiveComponentSize()
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("agent_recipe_chip_${recipe.id}")
                 ) {
-                    Text(
-                        text = starter,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = recipe.title,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1
+                        )
+                        if (!recipe.isBuiltIn) {
+                            Box(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clickable { onDeleteRecipe(recipe.id) },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Delete recipe ${recipe.title}",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            Surface(
+                onClick = onAddRecipe,
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(0.7.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("agent_new_recipe_chip")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(14.dp))
+                    Text("Save", style = MaterialTheme.typography.labelSmall)
                 }
             }
         }
@@ -1303,7 +1496,13 @@ private fun AgentEmptyWelcomeCard(
 }
 
 @Composable
-private fun AgentMessageBubble(msg: AgentChatMessage) {
+private fun AgentMessageBubble(
+    msg: AgentChatMessage,
+    isSpeaking: Boolean = false,
+    onToggleSpeak: (() -> Unit)? = null,
+    onCopyCsv: (() -> Unit)? = null,
+    onShareCsv: (() -> Unit)? = null
+) {
     val isUser = msg.role == "user"
     val bg = when (msg.role) {
         "user" -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f)
@@ -1319,7 +1518,7 @@ private fun AgentMessageBubble(msg: AgentChatMessage) {
     }
     val badgeColor = when {
         msg.badge.contains("VERIFIED") -> SafeGreen
-        msg.badge.contains("SAFETY") || msg.badge.contains("ERROR") -> WarningAmber
+        msg.badge.contains("SAFETY") || msg.badge.contains("ERROR") || msg.badge.contains("BLOCKED") -> WarningAmber
         msg.badge.contains("STOPPED") -> ShieldRed
         else -> MaterialTheme.colorScheme.primary
     }
@@ -1367,8 +1566,203 @@ private fun AgentMessageBubble(msg: AgentChatMessage) {
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurface
                     )
+                    if (onToggleSpeak != null || onCopyCsv != null || onShareCsv != null) {
+                        Row(
+                            modifier = Modifier.padding(top = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            if (onToggleSpeak != null) {
+                                IconButton(
+                                    onClick = onToggleSpeak,
+                                    modifier = Modifier.testTag("agent_tts_button_${msg.id}")
+                                ) {
+                                    Icon(
+                                        imageVector = if (isSpeaking) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
+                                        contentDescription = if (isSpeaking) "Stop reading" else "Read answer aloud",
+                                        tint = if (isSpeaking) SafeGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                            if (onCopyCsv != null) {
+                                IconButton(
+                                    onClick = onCopyCsv,
+                                    modifier = Modifier.testTag("agent_csv_copy_${msg.id}")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.ContentCopy,
+                                        contentDescription = "Copy CSV",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(17.dp)
+                                    )
+                                }
+                            }
+                            if (onShareCsv != null) {
+                                IconButton(
+                                    onClick = onShareCsv,
+                                    modifier = Modifier.testTag("agent_csv_share_${msg.id}")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Share,
+                                        contentDescription = "Share CSV",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(17.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun AgentAuditHistoryDialog(
+    entries: List<AgentAuditEntry>,
+    onClear: () -> Unit,
+    onRerun: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val formatter = remember { SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Agent Run Audit Log") },
+        text = {
+            if (entries.isEmpty()) {
+                Text(
+                    "No recorded runs yet. Completed, blocked, and handover runs appear here.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier.height(300.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(entries, key = { it.id }) { e ->
+                        val statusColor = when (e.status) {
+                            "DONE" -> SafeGreen
+                            "BLOCKED", "ERROR" -> ShieldRed
+                            else -> WarningAmber
+                        }
+                        Surface(
+                            onClick = { onRerun(e.goal) },
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "${e.status} • ${e.mode} • ${e.steps} steps",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = statusColor
+                                    )
+                                    Text(
+                                        text = formatter.format(Date(e.timestampMs)),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Text(
+                                    text = e.goal,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                val meta = listOf(e.host, e.providerModel).filter { it.isNotBlank() }.joinToString(" • ")
+                                if (meta.isNotBlank()) {
+                                    Text(
+                                        text = meta,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        },
+        dismissButton = {
+            if (entries.isNotEmpty()) {
+                TextButton(onClick = onClear) {
+                    Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Clear", color = MaterialTheme.colorScheme.error)
+                }
+            }
+        }
+    )
+}
+
+@Composable
+private fun AddAgentRecipeDialog(
+    initialPrompt: String,
+    initialMode: AgentExecutionMode,
+    onSave: (String, String, AgentExecutionMode) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var title by remember { mutableStateOf("") }
+    var prompt by remember { mutableStateOf(initialPrompt) }
+    var mode by remember { mutableStateOf(initialMode) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Save One-Tap Recipe") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    label = { Text("Short label (e.g. Daily News)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("recipe_title_input")
+                )
+                OutlinedTextField(
+                    value = prompt,
+                    onValueChange = { prompt = it },
+                    label = { Text("Agent instruction") },
+                    maxLines = 3,
+                    modifier = Modifier.fillMaxWidth().testTag("recipe_prompt_input")
+                )
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    AgentExecutionMode.entries.forEach { m ->
+                        FilterChip(
+                            selected = mode == m,
+                            onClick = { mode = m },
+                            label = { Text(m.label, style = MaterialTheme.typography.labelSmall) }
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSave(title, prompt, mode) },
+                enabled = title.isNotBlank() && prompt.isNotBlank(),
+                modifier = Modifier.testTag("recipe_save_confirm_button")
+            ) {
+                Text("Save")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
 }
