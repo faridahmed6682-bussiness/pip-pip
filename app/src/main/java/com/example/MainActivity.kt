@@ -135,11 +135,6 @@ class MainActivity : ComponentActivity() {
         viewModel.onTrimMemory(level)
     }
 
-    override fun onTrimMemory(level: Int) {
-        super.onTrimMemory(level)
-        viewModel.onTrimMemory(level)
-    }
-
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent?.action == Intent.ACTION_VIEW) {
             val data = intent.dataString
