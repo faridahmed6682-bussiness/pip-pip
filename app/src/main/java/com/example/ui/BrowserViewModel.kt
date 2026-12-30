@@ -451,6 +451,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun navigate(rawInput: String) {
         val url = resolveInputToUrl(rawInput)
         val tab = _uiState.value.activeTab
+        val wasInternal = InternalUrls.isInternal(tab.url)
         val isInternal = InternalUrls.isInternal(url)
         val title = when (url) {
             InternalUrls.NEW_TAB -> if (tab.isIncognito) "New Incognito tab" else "New tab"
@@ -497,17 +498,17 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 pendingDomainsByTab.remove(tab.id)
                 pendingBlockedByTab.remove(tab.id)
             }
-            val session = sessions[tab.id] ?: GeckoEngine.createSession(
-                context = getApplication(),
-                settings = _uiState.value.settings,
-                isIncognito = tab.isIncognito,
-                isDesktopSite = tab.isDesktopSite
-            ).also { created ->
-                sessions[tab.id] = created
+            val existing = sessions[tab.id]
+            if (existing != null && !wasInternal) {
+                runCatching { existing.setActive(true) }
+                GeckoEngine.markUrlRequested(existing, url)
+                existing.loadUri(url)
+            } else if (existing != null) {
+                // GeckoBrowserHost is mounting from an internal page; load strictly after setSession + setActive.
+                GeckoEngine.clearUrlRequested(existing)
             }
-            runCatching { session.setActive(true) }
-            GeckoEngine.markUrlRequested(session, url)
-            session.loadUri(url)
+            // When existing == null, GeckoBrowserHost.factory creates the session, attaches delegates,
+            // binds the GeckoDisplay via setSession + setActive(true), and then calls loadUri(url).
         } else if (url == InternalUrls.DEVTOOLS) {
             refreshDevToolsSnapshot()
         }
@@ -3851,6 +3852,16 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun onAppBackgroundChanged(inBackground: Boolean) {
+        if (!inBackground) {
+            sessions[_uiState.value.activeTabId]?.let { active ->
+                runCatching { active.setActive(true) }
+            }
+            if (_uiState.value.showAgentPanel) {
+                _museWebSession.value?.let { muse ->
+                    runCatching { muse.setActive(true) }
+                }
+            }
+        }
         val bridge = _uiState.value.mcpBridge
         if (inBackground && !bridge.config.allowBackgroundBridge && bridge.status == McpConnectionStatus.ONLINE) {
             mcpAutoPausedByBackground = true
@@ -4459,8 +4470,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 }
                 val snap = AgentGeckoBridge.takeSnapshot(session)
                 if (snap == null) {
-                    updateMcpActivityStatus(logId, McpActivityStatus.ERROR, "bridge timeout")
-                    sendMcpText(transport, McpBridgeLogic.buildJsonRpcError(id, -32005, "Failed to capture DOM snapshot."))
+                    val portReady = GeckoEngine.hasBridgePort(session)
+                    val summary = if (portReady) "bridge timeout" else "page bridge loading"
+                    val errMsg = if (portReady) {
+                        "Failed to capture DOM snapshot (bridge timeout)."
+                    } else {
+                        "Page bridge is still connecting; please retry snapshot shortly."
+                    }
+                    updateMcpActivityStatus(logId, McpActivityStatus.ERROR, summary)
+                    sendMcpText(transport, McpBridgeLogic.buildJsonRpcError(id, -32005, errMsg))
                     return
                 }
                 val res = JSONObject()

@@ -137,7 +137,7 @@ fun GeckoBrowserHost(
     onOpenQueued: (String) -> Unit = {},
     onRemoveQueued: (String) -> Unit = {},
     onDownloadStarted: (downloadManagerId: Long, fileName: String, url: String, mimeType: String) -> Unit = { _, _, _, _ -> },
-    useTextureView: Boolean = false,
+    useTextureView: Boolean = true,
     renderRecoveryKey: Int = 0,
     modifier: Modifier = Modifier
 ) {
@@ -251,8 +251,10 @@ fun GeckoBrowserHost(
     }
 
     fun attachDelegates(context: Context, session: GeckoSession) {
+        var darkModeInjectedForLoad = false
         session.progressDelegate = object : GeckoSession.ProgressDelegate {
             override fun onPageStart(session: GeckoSession, url: String) {
+                darkModeInjectedForLoad = false
                 pageErrorMessage = null
                 pageErrorUrl = null
                 pageErrorCode = null
@@ -278,7 +280,8 @@ fun GeckoBrowserHost(
             }
 
             override fun onProgressChange(session: GeckoSession, progress: Int) {
-                if (progress >= 25 && latestSettings.value.enhancedDarkMode) {
+                if (progress >= 25 && !darkModeInjectedForLoad && latestSettings.value.enhancedDarkMode) {
+                    darkModeInjectedForLoad = true
                     scope.launch {
                         GeckoEngine.sendBridgeCommand(
                             session = session,
@@ -701,6 +704,7 @@ fun GeckoBrowserHost(
             factory = { context ->
                 attachedContext = context
                 GeckoView(context).apply {
+                    setBackgroundColor(if (isDarkMode) 0xFF14161A.toInt() else android.graphics.Color.WHITE)
                     runCatching { setViewBackend(targetBackend) }
                     val isNew = existingSession == null
                     val session = existingSession ?: GeckoEngine.createSession(

@@ -11,8 +11,10 @@ import com.example.data.DohMode
 import com.example.data.FilteringMode
 import com.example.data.ThemeMode
 import com.example.data.WebRtcPolicy
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -60,8 +62,22 @@ object GeckoEngine {
     @Volatile
     private var bridgeObserverActive: Boolean = false
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
+
     fun markUrlRequested(session: GeckoSession, url: String) {
         if (url.isNotBlank()) sessionRequestedUrls[session] = url
+    }
+
+    fun clearUrlRequested(session: GeckoSession) {
+        sessionRequestedUrls.remove(session)
     }
 
     fun wasUrlRequested(session: GeckoSession, url: String): Boolean {
@@ -78,8 +94,12 @@ object GeckoEngine {
         if (bridgeObserverActive == active) return
         bridgeObserverActive = active
         val msg = JSONObject().put("cmd", "set_observer_active").put("active", active)
-        sessionPorts.values.forEach { port ->
-            runCatching { port.postMessage(msg) }
+        val ports = sessionPorts.values.toList()
+        if (ports.isEmpty()) return
+        runOnMain {
+            ports.forEach { port ->
+                runCatching { port.postMessage(msg) }
+            }
         }
     }
 
@@ -355,7 +375,22 @@ object GeckoEngine {
         args: JSONObject = JSONObject(),
         timeoutMs: Long = 5000L
     ): JSONObject? {
-        val port = sessionPorts[session] ?: return null
+        val port = sessionPorts[session] ?: run {
+            val waitBudgetMs = minOf(1500L, (timeoutMs / 2L).coerceAtLeast(300L))
+            var waited = 0L
+            var found: WebExtension.Port? = null
+            while (waited < waitBudgetMs) {
+                delay(100L)
+                waited += 100L
+                found = sessionPorts[session]
+                if (found != null) break
+            }
+            found
+        }
+        if (port == null) {
+            Log.w(TAG, "Bridge port not connected for command: $cmd")
+            return null
+        }
         val reqId = UUID.randomUUID().toString()
         val message = JSONObject().apply {
             put("reqId", reqId)
@@ -369,8 +404,13 @@ object GeckoEngine {
         val deferred = CompletableDeferred<JSONObject>()
         pendingRequests[reqId] = deferred
         return try {
-            port.postMessage(message)
+            // WebExtension.Port.postMessage is @UiThread; calling it on Dispatchers.IO fails silently.
+            withContext(Dispatchers.Main.immediate) {
+                port.postMessage(message)
+            }
             withTimeoutOrNull(timeoutMs) { deferred.await() }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             Log.w(TAG, "Bridge command failed: $cmd", t)
             null

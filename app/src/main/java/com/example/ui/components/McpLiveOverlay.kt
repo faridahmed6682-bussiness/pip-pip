@@ -124,11 +124,11 @@ fun McpLiveOverlay(
                             .background(MaterialTheme.colorScheme.outlineVariant)
                     )
 
-                    // Header row: title + status dot + Pause + Take Control
+                    // Header row: title + status dot on the left, PiP + close icons on the right
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Column(
                             modifier = Modifier.weight(1f)
@@ -153,36 +153,11 @@ fun McpLiveOverlay(
                                 Text(
                                     text = statusText,
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = dotColor
+                                    color = dotColor,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
-                        }
-
-                        OutlinedButton(
-                            onClick = onTogglePause,
-                            shape = RoundedCornerShape(999.dp),
-                            modifier = Modifier.testTag("mcp_overlay_pause_button")
-                        ) {
-                            Text(
-                                text = if (bridgeState.status == McpConnectionStatus.PAUSED) "Resume" else "Pause",
-                                style = MaterialTheme.typography.labelMedium
-                            )
-                        }
-
-                        Button(
-                            onClick = onTakeControl,
-                            shape = RoundedCornerShape(999.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.primaryContainer,
-                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                            ),
-                            modifier = Modifier.testTag("mcp_overlay_take_control_button")
-                        ) {
-                            Text(
-                                text = "Take Control",
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                maxLines = 1
-                            )
                         }
 
                         if (onEnterPip != null) {
@@ -208,6 +183,45 @@ fun McpLiveOverlay(
                                 contentDescription = "Minimize remote bridge overlay",
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
+                    // Action row: Pause/Resume and Take Control with full readable width
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onTogglePause,
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("mcp_overlay_pause_button")
+                        ) {
+                            Text(
+                                text = if (bridgeState.status == McpConnectionStatus.PAUSED) "Resume" else "Pause",
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1
+                            )
+                        }
+
+                        Button(
+                            onClick = onTakeControl,
+                            shape = RoundedCornerShape(999.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("mcp_overlay_take_control_button")
+                        ) {
+                            Text(
+                                text = "Take Control",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                maxLines = 1
                             )
                         }
                     }
