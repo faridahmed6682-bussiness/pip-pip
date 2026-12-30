@@ -1,3 +1,6 @@
-mcp[cli]>=1.10.0
+mcp[cli]>=1.10.0,<2
 websockets>=14.0
 uvicorn[standard]>=0.32.0
+
+
+
