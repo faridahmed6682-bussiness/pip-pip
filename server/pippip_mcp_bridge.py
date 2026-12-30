@@ -32,7 +32,9 @@ import json
 import logging
 import os
 import sys
+import time
 import urllib.parse
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -45,6 +47,9 @@ logging.basicConfig(
 logger = logging.getLogger("pippip-mcp-bridge")
 
 MAX_PAYLOAD_BYTES = 4 * 1024 * 1024  # Matches McpWebSocketTransport.MAX_FRAME_BYTES
+MAX_PROMPT_BODY_BYTES = 16 * 1024
+MAX_PROMPT_CHARS = 2000
+MAX_PROMPT_QUEUE = 20
 ALLOWED_KEYS = {"Enter", "Escape", "Tab", "Backspace", "ArrowDown", "ArrowUp"}
 ALLOWED_SCROLL_DIRS = {"down", "up", "top", "bottom"}
 
@@ -130,7 +135,9 @@ class AndroidBridgeHub:
     timeout_seconds: float = 95.0
     _conn: _AsyncSendAdapter | None = None
     _next_id: int = 1
+    _next_prompt_id: int = 1
     _pending: dict[int, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)
+    _prompt_queue: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=MAX_PROMPT_QUEUE))
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _client_info: dict[str, Any] = field(default_factory=dict)
 
@@ -281,6 +288,84 @@ class AndroidBridgeHub:
                 fut.set_exception(RuntimeError(reason))
         self._pending.clear()
 
+    async def notify_android(self, method: str, params: dict[str, Any]) -> None:
+        async with self._lock:
+            conn = self._conn
+        if conn is None:
+            return
+        payload = {"jsonrpc": "2.0", "method": method, "params": params}
+        try:
+            await conn.send(json.dumps(payload, separators=(",", ":")))
+        except Exception as exc:
+            logger.debug("Could not deliver notification %s to Android: %s", method, exc)
+
+    async def enqueue_prompt(self, prompt: str, active_url: str = "", active_title: str = "") -> dict[str, Any]:
+        clean_prompt = prompt.strip()[:MAX_PROMPT_CHARS]
+        if not clean_prompt:
+            raise ValueError("Prompt cannot be empty.")
+        clean_url = active_url.strip()
+        if clean_url and not _is_valid_http_url(clean_url):
+            clean_url = ""
+        clean_title = active_title.strip()[:120]
+        async with self._lock:
+            pid = f"p{self._next_prompt_id}"
+            self._next_prompt_id += 1
+            entry = {
+                "id": pid,
+                "prompt": clean_prompt,
+                "activeUrl": clean_url,
+                "activeTitle": clean_title,
+                "status": "pending",
+                "summary": "",
+                "createdAt": int(time.time()),
+            }
+            self._prompt_queue.append(entry)
+        return dict(entry)
+
+    async def pop_next_prompt(self) -> dict[str, Any] | None:
+        picked: dict[str, Any] | None = None
+        async with self._lock:
+            for item in self._prompt_queue:
+                if item.get("status") == "pending":
+                    item["status"] = "picked_up"
+                    picked = dict(item)
+                    break
+        if picked is not None:
+            await self.notify_android(
+                "prompt/status",
+                {
+                    "id": picked["id"],
+                    "status": "picked_up",
+                    "summary": "Muse picked up your instruction.",
+                },
+            )
+        return picked
+
+    async def complete_prompt(self, prompt_id: str, summary: str) -> dict[str, Any] | None:
+        target_id = prompt_id.strip()
+        clean_summary = summary.strip()[:1500]
+        updated: dict[str, Any] | None = None
+        async with self._lock:
+            for item in self._prompt_queue:
+                if item.get("id") == target_id:
+                    item["status"] = "completed"
+                    item["summary"] = clean_summary
+                    updated = dict(item)
+                    break
+        if updated is not None:
+            await self.notify_android(
+                "prompt/status",
+                {
+                    "id": updated["id"],
+                    "status": "completed",
+                    "summary": clean_summary or "Muse finished your instruction.",
+                },
+            )
+        return updated
+
+    def pending_prompt_count(self) -> int:
+        return sum(1 for item in self._prompt_queue if item.get("status") == "pending")
+
     async def call_tool(self, tool_name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         async with self._lock:
             conn = self._conn
@@ -333,36 +418,42 @@ def build_mcp_server(hub: AndroidBridgeHub, host: str, port: int) -> FastMCP:
         """Check connectivity to the paired Pip Pip Android browser."""
         return await hub.call_tool("ping")
 
+    def _with_tab_id(args: dict[str, Any], tab_id: str) -> dict[str, Any]:
+        clean = tab_id.strip()
+        if clean:
+            args["tabId"] = clean
+        return args
+
     @mcp.tool()
-    async def get_active_tab() -> dict[str, Any]:
-        """Return URL, title, and loading state of the active tab in Pip Pip."""
-        return await hub.call_tool("get_active_tab")
+    async def get_active_tab(tabId: str = "") -> dict[str, Any]:
+        """Return URL, title, and loading state of the active main browser tab (or tabId)."""
+        return await hub.call_tool("get_active_tab", _with_tab_id({}, tabId))
 
     @mcp.tool()
     async def list_tabs() -> dict[str, Any]:
-        """List all open tabs in Pip Pip."""
+        """List all open main browser tabs (excludes embedded Muse Web chat)."""
         return await hub.call_tool("list_tabs")
 
     @mcp.tool()
-    async def snapshot() -> dict[str, Any]:
-        """Capture compact interactive DOM element refs on the active page."""
-        return await hub.call_tool("snapshot")
+    async def snapshot(tabId: str = "") -> dict[str, Any]:
+        """Capture compact interactive DOM element refs on the active tab or tabId."""
+        return await hub.call_tool("snapshot", _with_tab_id({}, tabId))
 
     @mcp.tool()
-    async def read_page() -> dict[str, Any]:
-        """Extract clean readable text from the active page (vault secrets masked on-device)."""
-        return await hub.call_tool("read_page")
+    async def read_page(tabId: str = "") -> dict[str, Any]:
+        """Extract clean readable text from the active tab or tabId (vault secrets masked on-device)."""
+        return await hub.call_tool("read_page", _with_tab_id({}, tabId))
 
     @mcp.tool()
-    async def extract_tables() -> dict[str, Any]:
-        """Extract structured HTML tables from the active page as CSV."""
-        return await hub.call_tool("extract_tables")
+    async def extract_tables(tabId: str = "") -> dict[str, Any]:
+        """Extract structured HTML tables from the active tab or tabId as CSV."""
+        return await hub.call_tool("extract_tables", _with_tab_id({}, tabId))
 
     @mcp.tool()
-    async def capture_screenshot(scale: float = 0.5) -> Image:
-        """Capture a scaled JPEG screenshot of the active tab (approval-gated on device)."""
+    async def capture_screenshot(scale: float = 0.5, tabId: str = "") -> Image:
+        """Capture a scaled JPEG screenshot of the active tab or tabId (approval-gated on device)."""
         safe_scale = max(0.25, min(0.85, float(scale)))
-        result = await hub.call_tool("capture_screenshot", {"scale": safe_scale})
+        result = await hub.call_tool("capture_screenshot", _with_tab_id({"scale": safe_scale}, tabId))
         data_b64 = str(result.get("dataBase64", "")).strip()
         if data_b64.startswith("data:") and "," in data_b64:
             data_b64 = data_b64.split(",", 1)[1].strip()
@@ -375,66 +466,95 @@ def build_mcp_server(hub: AndroidBridgeHub, host: str, port: int) -> FastMCP:
         return Image(data=image_bytes, format="jpeg")
 
     @mcp.tool()
-    async def open_url(url: str) -> dict[str, Any]:
-        """Navigate the active tab to an http:// or https:// URL (approval-gated on device)."""
+    async def open_url(url: str, tabId: str = "") -> dict[str, Any]:
+        """Navigate the active tab (or tabId) to an http:// or https:// URL (approval-gated on device)."""
         clean_url = url.strip()
         if not _is_valid_http_url(clean_url):
             raise ValueError("Only valid http:// and https:// URLs are allowed.")
-        return await hub.call_tool("open_url", {"url": clean_url})
+        return await hub.call_tool("open_url", _with_tab_id({"url": clean_url}, tabId))
 
     @mcp.tool()
-    async def click_element(snapshotId: int, targetId: int, expectedLabel: str) -> dict[str, Any]:
+    async def click_element(snapshotId: int, targetId: int, expectedLabel: str, tabId: str = "") -> dict[str, Any]:
         """Click an element referenced by a recent snapshot (approval-gated on device)."""
         return await hub.call_tool(
             "click_element",
-            {
-                "snapshotId": int(snapshotId),
-                "targetId": int(targetId),
-                "expectedLabel": expectedLabel.strip(),
-            },
+            _with_tab_id(
+                {
+                    "snapshotId": int(snapshotId),
+                    "targetId": int(targetId),
+                    "expectedLabel": expectedLabel.strip(),
+                },
+                tabId,
+            ),
         )
 
     @mcp.tool()
-    async def type_text(snapshotId: int, targetId: int, text: str, expectedLabel: str) -> dict[str, Any]:
+    async def type_text(snapshotId: int, targetId: int, text: str, expectedLabel: str, tabId: str = "") -> dict[str, Any]:
         """Type text or a {{VAULT:key}} token into a field (resolved locally on Android)."""
         return await hub.call_tool(
             "type_text",
-            {
-                "snapshotId": int(snapshotId),
-                "targetId": int(targetId),
-                "text": text,
-                "expectedLabel": expectedLabel.strip(),
-            },
+            _with_tab_id(
+                {
+                    "snapshotId": int(snapshotId),
+                    "targetId": int(targetId),
+                    "text": text,
+                    "expectedLabel": expectedLabel.strip(),
+                },
+                tabId,
+            ),
         )
 
     @mcp.tool()
-    async def select_option(snapshotId: int, targetId: int, value: str, expectedLabel: str) -> dict[str, Any]:
+    async def select_option(snapshotId: int, targetId: int, value: str, expectedLabel: str, tabId: str = "") -> dict[str, Any]:
         """Select an option in a native <select> or custom combobox (approval-gated on device)."""
         return await hub.call_tool(
             "select_option",
-            {
-                "snapshotId": int(snapshotId),
-                "targetId": int(targetId),
-                "value": value,
-                "expectedLabel": expectedLabel.strip(),
-            },
+            _with_tab_id(
+                {
+                    "snapshotId": int(snapshotId),
+                    "targetId": int(targetId),
+                    "value": value,
+                    "expectedLabel": expectedLabel.strip(),
+                },
+                tabId,
+            ),
         )
 
     @mcp.tool()
-    async def press_key(key: str) -> dict[str, Any]:
+    async def press_key(key: str, tabId: str = "") -> dict[str, Any]:
         """Send a safe key (Enter, Escape, Tab, Backspace, ArrowDown, ArrowUp)."""
         clean_key = key.strip()
         if clean_key not in ALLOWED_KEYS:
             raise ValueError(f"Key must be one of: {', '.join(sorted(ALLOWED_KEYS))}")
-        return await hub.call_tool("press_key", {"key": clean_key})
+        return await hub.call_tool("press_key", _with_tab_id({"key": clean_key}, tabId))
 
     @mcp.tool()
-    async def scroll(direction: str = "down") -> dict[str, Any]:
-        """Scroll the active page (down, up, top, bottom)."""
+    async def scroll(direction: str = "down", tabId: str = "") -> dict[str, Any]:
+        """Scroll the active page or tabId (down, up, top, bottom)."""
         clean_dir = direction.strip().lower()
         if clean_dir not in ALLOWED_SCROLL_DIRS:
             raise ValueError(f"Direction must be one of: {', '.join(sorted(ALLOWED_SCROLL_DIRS))}")
-        return await hub.call_tool("scroll", {"direction": clean_dir})
+        return await hub.call_tool("scroll", _with_tab_id({"direction": clean_dir}, tabId))
+
+    @mcp.tool()
+    async def check_pending_prompt() -> dict[str, Any]:
+        """Fetch the next instruction queued from the Pip Pip Agent Panel (if any)."""
+        item = await hub.pop_next_prompt()
+        if item is None:
+            return {"hasPrompt": False, "pendingCount": 0}
+        return {
+            "hasPrompt": True,
+            "prompt": item,
+            "remainingPending": hub.pending_prompt_count(),
+        }
+
+    @mcp.tool()
+    async def complete_pending_prompt(promptId: str, summary: str) -> dict[str, Any]:
+        """Report completion summary back to the Pip Pip Agent Panel for a queued instruction."""
+        updated = await hub.complete_prompt(promptId, summary)
+        if updated is None:
+            return {"ok": False, "error": "Prompt ID not found."}
+        return {"ok": True, "id": updated["id"], "status": updated["status"]}
 
     return mcp
 
@@ -467,6 +587,27 @@ def _build_single_port_asgi_app(
         )
         await send({"type": "http.response.body", "body": b"" if head_only else raw})
 
+    async def _read_json_body(receive: Any, max_bytes: int = MAX_PROMPT_BODY_BYTES) -> dict[str, Any]:
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            event = await receive()
+            if event.get("type") != "http.request":
+                break
+            chunk = event.get("body", b"") or b""
+            total += len(chunk)
+            if total > max_bytes:
+                raise OverflowError("Request body too large.")
+            chunks.append(chunk)
+            if not event.get("more_body", False):
+                break
+        if not chunks:
+            return {}
+        parsed = json.loads(b"".join(chunks).decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise ValueError("JSON object expected.")
+        return parsed
+
     async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
         stype = scope.get("type")
         if stype == "lifespan":
@@ -482,7 +623,8 @@ def _build_single_port_asgi_app(
             return
 
         if stype == "http":
-            head_only = str(scope.get("method", "GET")).upper() == "HEAD"
+            method = str(scope.get("method", "GET")).upper()
+            head_only = method == "HEAD"
             if path in {"/health", "/healthz", "/"}:
                 await _send_json(
                     send,
@@ -491,9 +633,43 @@ def _build_single_port_asgi_app(
                         "service": "pip-pip-mcp-bridge",
                         "ok": True,
                         "androidConnected": hub.is_connected,
+                        "pendingPrompts": hub.pending_prompt_count(),
                     },
                     head_only=head_only,
                 )
+                return
+
+            if path == "/prompt":
+                headers = {k.decode("latin1").lower(): v.decode("latin1") for k, v in scope.get("headers", [])}
+                if not hub.is_authorized(headers.get("authorization", "")):
+                    await _send_json(send, 401, {"error": "Unauthorized"}, head_only=head_only)
+                    return
+                if method == "POST":
+                    try:
+                        payload = await _read_json_body(receive)
+                        entry = await hub.enqueue_prompt(
+                            prompt=str(payload.get("prompt", "")),
+                            active_url=str(payload.get("activeUrl", "")),
+                            active_title=str(payload.get("activeTitle", "")),
+                        )
+                    except OverflowError:
+                        await _send_json(send, 413, {"error": "Payload too large."})
+                        return
+                    except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                        await _send_json(send, 400, {"error": str(exc)[:120]})
+                        return
+                    await _send_json(
+                        send,
+                        200,
+                        {
+                            "ok": True,
+                            "id": entry["id"],
+                            "status": entry["status"],
+                            "pendingCount": hub.pending_prompt_count(),
+                        },
+                    )
+                    return
+                await _send_json(send, 405, {"error": "Method not allowed."}, head_only=head_only)
                 return
 
             if path == normalized_ws_path:
@@ -553,7 +729,7 @@ async def run_all() -> None:
         ws_path = (os.getenv("BRIDGE_WS_PATH", "/ws").strip() or "/ws").rstrip("/") or "/ws"
         if not ws_path.startswith("/"):
             ws_path = "/" + ws_path
-        reserved_mcp_paths = {"/mcp", "/sse", "/messages", "/health", "/healthz", "/"}
+        reserved_mcp_paths = {"/mcp", "/sse", "/messages", "/health", "/healthz", "/prompt", "/"}
         if ws_path in reserved_mcp_paths:
             logger.warning("Single-port mode detected; moving Android WebSocket from %s to /ws to avoid conflict.", ws_path)
             ws_path = "/ws"

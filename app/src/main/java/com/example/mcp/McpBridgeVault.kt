@@ -30,6 +30,7 @@ object McpBridgeVault {
     private const val K_VAULT_MASK = "vault_masking"
     private const val K_ALLOW_BG = "allow_background"
     private const val K_AUTO_WAKE = "auto_wake_on_launch"
+    private const val K_MUSE_URL = "muse_web_url"
 
     fun load(context: Context): McpBridgeConfig {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -45,7 +46,10 @@ object McpBridgeVault {
             alwaysAskWriteActions = prefs.getBoolean(K_ASK_WRITE, true),
             vaultMaskingEnabled = prefs.getBoolean(K_VAULT_MASK, true),
             allowBackgroundBridge = prefs.getBoolean(K_ALLOW_BG, false),
-            autoWakeOnLaunch = prefs.getBoolean(K_AUTO_WAKE, true)
+            autoWakeOnLaunch = prefs.getBoolean(K_AUTO_WAKE, true),
+            museWebUrl = McpBridgeLogic.normalizeMuseWebUrl(
+                prefs.getString(K_MUSE_URL, McpBridgeLogic.DEFAULT_MUSE_WEB_URL).orEmpty()
+            )
         )
     }
 
@@ -59,6 +63,7 @@ object McpBridgeVault {
             .putBoolean(K_VAULT_MASK, config.vaultMaskingEnabled)
             .putBoolean(K_ALLOW_BG, config.allowBackgroundBridge)
             .putBoolean(K_AUTO_WAKE, config.autoWakeOnLaunch)
+            .putString(K_MUSE_URL, McpBridgeLogic.normalizeMuseWebUrl(config.museWebUrl))
             .apply()
     }
 

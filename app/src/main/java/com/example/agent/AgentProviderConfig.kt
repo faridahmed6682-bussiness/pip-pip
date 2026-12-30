@@ -127,8 +127,9 @@ object AgentModelRouter {
         "meta-llama/llama-4-scout-17b-16e-instruct"
     )
 
-    // OpenRouter :free models
+    // OpenRouter :free models (includes Meta Muse Ember 1.1 free tier with vision & tool-calling)
     val OPENROUTER_FAST_MODELS = listOf(
+        "meta/muse-ember-1.1:free",
         "openrouter/free",
         "google/gemma-3-27b-it:free",
         "meta-llama/llama-3.3-70b-instruct:free",
@@ -136,6 +137,7 @@ object AgentModelRouter {
     )
 
     val OPENROUTER_PLANNER_MODELS = listOf(
+        "meta/muse-ember-1.1:free",
         "meta-llama/llama-3.3-70b-instruct:free",
         "qwen/qwen3-next-80b-a3b-instruct:free",
         "google/gemma-3-27b-it:free",
@@ -143,6 +145,7 @@ object AgentModelRouter {
     )
 
     val OPENROUTER_VISION_MODELS = listOf(
+        "meta/muse-ember-1.1:free",
         "google/gemma-3-27b-it:free",
         "mistralai/mistral-small-3.1-24b-instruct:free",
         "openrouter/free"

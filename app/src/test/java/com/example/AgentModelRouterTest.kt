@@ -60,6 +60,13 @@ class AgentModelRouterTest {
             keys.copy(routingPreference = RoutingPreference.OPENROUTER_FIRST)
         )
         assertEquals(AiProvider.OPENROUTER, orFirst.first().provider)
+        assertEquals("meta/muse-ember-1.1:free", orFirst.first().modelId)
+
+        val orVision = AgentModelRouter.buildFallbackChain(
+            AgentTaskType.VISION,
+            keys.copy(routingPreference = RoutingPreference.OPENROUTER_FIRST)
+        )
+        assertEquals("meta/muse-ember-1.1:free", orVision.first().modelId)
     }
 
     @Test

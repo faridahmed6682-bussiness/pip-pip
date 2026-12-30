@@ -141,4 +141,73 @@ class McpBridgeLogicTest {
         assertEquals(null, McpBridgeLogic.buildHealthCheckUrl(""))
         assertEquals(null, McpBridgeLogic.buildHealthCheckUrl("javascript:alert(1)"))
     }
+
+    @Test
+    fun buildPromptQueueUrl_andFormatShareMessage_areSafeAndAccurate() {
+        assertEquals(
+            "https://my-app.onrender.com/prompt",
+            McpBridgeLogic.buildPromptQueueUrl("wss://my-app.onrender.com/ws")
+        )
+        assertEquals(
+            "https://my-app.onrender.com/prompt",
+            McpBridgeLogic.buildPromptQueueUrl("https://user:pass@my-app.onrender.com/ws?x=1")
+        )
+        assertEquals(null, McpBridgeLogic.buildPromptQueueUrl("ws://public.example.com/ws"))
+
+        val withUrl = McpBridgeLogic.formatMuseShareMessage(
+            prompt = "Summarize this article",
+            activeUrl = "https://example.com/news",
+            activeTitle = "Example News"
+        )
+        assertTrue(withUrl.contains("Summarize this article"))
+        assertTrue(withUrl.contains("Example News"))
+        assertTrue(withUrl.contains("https://example.com/news"))
+
+        val unsafeUrl = McpBridgeLogic.formatMuseShareMessage(
+            prompt = "Check page",
+            activeUrl = "javascript:alert(1)",
+            activeTitle = "Bad"
+        )
+        assertEquals("Check page", unsafeUrl)
+    }
+
+    @Test
+    fun normalizeMuseWebUrl_enforcesHttpsAndDefaultsSafely() {
+        assertEquals("https://muse.ai", McpBridgeLogic.normalizeMuseWebUrl(""))
+        assertEquals("https://muse.ai", McpBridgeLogic.normalizeMuseWebUrl("muse.ai"))
+        assertEquals("https://www.meta.ai", McpBridgeLogic.normalizeMuseWebUrl("http://www.meta.ai"))
+        assertEquals("https://muse.ai", McpBridgeLogic.normalizeMuseWebUrl("javascript:alert(1)"))
+        assertEquals("https://muse.ai", McpBridgeLogic.normalizeMuseWebUrl("file:///etc/passwd"))
+        assertEquals(
+            "https://custom.example.com/chat",
+            McpBridgeLogic.normalizeMuseWebUrl("https://custom.example.com/chat")
+        )
+    }
+
+    @Test
+    fun toolSpecs_includeOptionalTabIdForBrowserTools() {
+        val byName = McpBridgeLogic.TOOL_SPECS.associateBy { it.name }
+        val expectedWithTabId = listOf(
+            "get_active_tab",
+            "snapshot",
+            "read_page",
+            "extract_tables",
+            "capture_screenshot",
+            "open_url",
+            "click_element",
+            "type_text",
+            "select_option",
+            "press_key",
+            "scroll"
+        )
+        expectedWithTabId.forEach { toolName ->
+            val spec = byName[toolName]
+            assertTrue("Missing tool spec for $toolName", spec != null)
+            assertTrue(
+                "Expected tabId arg on $toolName",
+                spec!!.argTypes.containsKey("tabId")
+            )
+        }
+    }
 }
+

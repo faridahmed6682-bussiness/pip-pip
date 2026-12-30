@@ -39,7 +39,8 @@ data class McpBridgeConfig(
     val alwaysAskWriteActions: Boolean = true,
     val vaultMaskingEnabled: Boolean = true,
     val allowBackgroundBridge: Boolean = false,
-    val autoWakeOnLaunch: Boolean = true
+    val autoWakeOnLaunch: Boolean = true,
+    val museWebUrl: String = McpBridgeLogic.DEFAULT_MUSE_WEB_URL
 )
 
 data class McpActivityEntry(
@@ -89,6 +90,7 @@ data class McpBridgeUiState(
 object McpBridgeLogic {
 
     const val MAX_LOG_ENTRIES = 50
+    const val DEFAULT_MUSE_WEB_URL = "https://muse.ai"
     private const val WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
     private val secureRandom = SecureRandom()
 
@@ -187,6 +189,52 @@ object McpBridgeLogic {
         return "$scheme://$formattedHost$portSuffix/health"
     }
 
+    /**
+     * Converts a normalized MCP bridge endpoint (e.g. `wss://app.onrender.com/ws`)
+     * into its authenticated HTTPS `/prompt` queue endpoint for Agent Panel -> Muse handoff.
+     * Never appends query parameters or credentials.
+     */
+    fun buildPromptQueueUrl(rawEndpoint: String): String? {
+        val health = buildHealthCheckUrl(rawEndpoint) ?: return null
+        return health.removeSuffix("/health") + "/prompt"
+    }
+
+    /**
+     * Validates and normalizes the embedded Muse Web portal URL shown inside the Agent Panel.
+     * Strictly enforces HTTPS so login cookies and Meta accounts are never loaded over plaintext HTTP.
+     */
+    fun normalizeMuseWebUrl(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return DEFAULT_MUSE_WEB_URL
+        val candidate = when {
+            trimmed.startsWith("https://", ignoreCase = true) -> trimmed
+            trimmed.startsWith("http://", ignoreCase = true) -> "https://" + trimmed.substring(7)
+            trimmed.contains("://") -> return DEFAULT_MUSE_WEB_URL
+            else -> "https://$trimmed"
+        }
+        val uri = runCatching { URI(candidate) }.getOrNull() ?: return DEFAULT_MUSE_WEB_URL
+        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return DEFAULT_MUSE_WEB_URL
+        if (scheme != "https" || uri.host.isNullOrBlank()) return DEFAULT_MUSE_WEB_URL
+        return candidate
+    }
+
+    /**
+     * Formats an instruction + active browser page context to share straight into Muse App / WhatsApp.
+     */
+    fun formatMuseShareMessage(prompt: String, activeUrl: String, activeTitle: String): String {
+        val cleanPrompt = prompt.trim()
+        val cleanUrl = activeUrl.trim()
+        val cleanTitle = activeTitle.trim()
+        return buildString {
+            append(cleanPrompt)
+            if (isSafeNavigationUrl(cleanUrl)) {
+                append("\n\nActive Pip Pip tab")
+                if (cleanTitle.isNotEmpty()) append(": ").append(cleanTitle.take(80))
+                append("\n").append(cleanUrl)
+            }
+        }
+    }
+
     fun isLocalDevHost(host: String): Boolean {
         val h = host.trim().lowercase(Locale.ROOT).removeSurrounding("[", "]")
         if (h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "10.0.2.2") return true
@@ -273,60 +321,78 @@ object McpBridgeLogic {
 
     val TOOL_SPECS: List<McpToolSpec> = listOf(
         McpToolSpec("ping", "Check bridge connectivity."),
-        McpToolSpec("get_active_tab", "Return URL, title, and loading state of the active tab."),
-        McpToolSpec("list_tabs", "List all open browser tabs."),
-        McpToolSpec("snapshot", "Capture compact interactive DOM element refs on the active page."),
-        McpToolSpec("read_page", "Extract clean readable text from the active page."),
-        McpToolSpec("extract_tables", "Extract structured HTML tables as CSV."),
+        McpToolSpec(
+            name = "get_active_tab",
+            description = "Return URL, title, and loading state of the active browser tab (or tabId).",
+            argTypes = mapOf("tabId" to "string")
+        ),
+        McpToolSpec("list_tabs", "List all open main browser tabs (excludes embedded Muse Web chat)."),
+        McpToolSpec(
+            name = "snapshot",
+            description = "Capture compact interactive DOM element refs on the active tab or tabId.",
+            argTypes = mapOf("tabId" to "string")
+        ),
+        McpToolSpec(
+            name = "read_page",
+            description = "Extract clean readable text from the active tab or tabId.",
+            argTypes = mapOf("tabId" to "string")
+        ),
+        McpToolSpec(
+            name = "extract_tables",
+            description = "Extract structured HTML tables as CSV from the active tab or tabId.",
+            argTypes = mapOf("tabId" to "string")
+        ),
         McpToolSpec(
             name = "capture_screenshot",
-            description = "Capture a scaled JPEG viewport screenshot of the active tab (approval-gated).",
-            argTypes = mapOf("scale" to "number")
+            description = "Capture a scaled JPEG viewport screenshot of the active tab or tabId (approval-gated).",
+            argTypes = mapOf("scale" to "number", "tabId" to "string")
         ),
         McpToolSpec(
             name = "open_url",
-            description = "Navigate active tab to an http/https URL.",
+            description = "Navigate the active tab (or tabId) to an http/https URL.",
             requiredArgs = listOf("url"),
-            argTypes = mapOf("url" to "string")
+            argTypes = mapOf("url" to "string", "tabId" to "string")
         ),
         McpToolSpec(
             name = "click_element",
-            description = "Click an element by snapshotId, targetId, and expectedLabel.",
+            description = "Click an element by snapshotId, targetId, and expectedLabel (optional tabId).",
             requiredArgs = listOf("snapshotId", "targetId", "expectedLabel"),
-            argTypes = mapOf("snapshotId" to "integer", "targetId" to "integer", "expectedLabel" to "string")
+            argTypes = mapOf("snapshotId" to "integer", "targetId" to "integer", "expectedLabel" to "string", "tabId" to "string")
         ),
         McpToolSpec(
             name = "type_text",
-            description = "Type text or {{VAULT:key}} token into a field.",
+            description = "Type text or {{VAULT:key}} token into a field (optional tabId).",
             requiredArgs = listOf("snapshotId", "targetId", "text", "expectedLabel"),
             argTypes = mapOf(
                 "snapshotId" to "integer",
                 "targetId" to "integer",
                 "text" to "string",
-                "expectedLabel" to "string"
+                "expectedLabel" to "string",
+                "tabId" to "string"
             )
         ),
         McpToolSpec(
             name = "select_option",
-            description = "Select an option in a native <select> or custom combobox.",
+            description = "Select an option in a native <select> or custom combobox (optional tabId).",
             requiredArgs = listOf("snapshotId", "targetId", "value", "expectedLabel"),
             argTypes = mapOf(
                 "snapshotId" to "integer",
                 "targetId" to "integer",
                 "value" to "string",
-                "expectedLabel" to "string"
+                "expectedLabel" to "string",
+                "tabId" to "string"
             )
         ),
         McpToolSpec(
             name = "press_key",
             description = "Send a safe key (Enter, Escape, Tab, Backspace, ArrowDown, ArrowUp).",
             requiredArgs = listOf("key"),
-            argTypes = mapOf("key" to "string")
+            argTypes = mapOf("key" to "string", "tabId" to "string")
         ),
         McpToolSpec(
             name = "scroll",
-            description = "Scroll the active page (down, up, top, bottom).",
-            argTypes = mapOf("direction" to "string")
+            description = "Scroll the active page or tabId (down, up, top, bottom).",
+            argTypes = mapOf("direction" to "string", "tabId" to "string")
         )
     )
 

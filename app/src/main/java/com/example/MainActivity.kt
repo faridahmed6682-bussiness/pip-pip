@@ -615,6 +615,7 @@ private fun MunsiBrowserApp(
             }
 
             if (state.showAgentPanel && !state.showTabSwitcher) {
+                val museWebSession by viewModel.museWebSession.collectAsStateWithLifecycle()
                 AgentPanelOverlay(
                     messages = state.agentMessages,
                     isRunning = state.agentRunning,
@@ -656,6 +657,21 @@ private fun MunsiBrowserApp(
                     onOpenAutofill = {
                         viewModel.setShowAgentPanel(false)
                         viewModel.navigate(InternalUrls.AUTOFILL)
+                    },
+                    mcpStatus = state.mcpBridge.status,
+                    mcpEndpointConfigured = state.mcpBridge.config.endpointUrl.isNotBlank(),
+                    activePageUrl = activeTab.url,
+                    activePageTitle = activeTab.title,
+                    museWebSession = museWebSession,
+                    museWebUrl = state.mcpBridge.config.museWebUrl,
+                    onEnsureMuseSession = viewModel::ensureMuseWebSession,
+                    onSleepMuseSession = viewModel::sleepMuseWebSession,
+                    onUpdateMuseUrl = viewModel::setMuseWebUrl,
+                    onMusePanelOpened = viewModel::onMusePanelOpened,
+                    onSendPromptToMuse = viewModel::sendPromptToMuse,
+                    onOpenMcpBridge = {
+                        viewModel.setShowAgentPanel(false)
+                        viewModel.navigate(InternalUrls.MCP_BRIDGE)
                     },
                     onClose = { viewModel.setShowAgentPanel(false) },
                     modifier = Modifier.align(androidx.compose.ui.Alignment.BottomCenter)

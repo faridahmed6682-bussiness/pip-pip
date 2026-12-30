@@ -141,6 +141,9 @@ import androidx.compose.ui.platform.LocalContext
 import com.example.agent.AgentAuditEntry
 import com.example.agent.AgentRecipe
 import com.example.agent.AgentWorkflowTools
+import com.example.mcp.McpBridgeLogic
+import com.example.mcp.McpConnectionStatus
+import org.mozilla.geckoview.GeckoSession
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -204,6 +207,18 @@ fun AgentPanelOverlay(
     onClearAuditLog: () -> Unit = {},
     onOpenKeys: () -> Unit = {},
     onOpenAutofill: () -> Unit = {},
+    mcpStatus: McpConnectionStatus = McpConnectionStatus.OFFLINE,
+    mcpEndpointConfigured: Boolean = false,
+    activePageUrl: String = "",
+    activePageTitle: String = "",
+    museWebSession: GeckoSession? = null,
+    museWebUrl: String = McpBridgeLogic.DEFAULT_MUSE_WEB_URL,
+    onEnsureMuseSession: () -> Unit = {},
+    onSleepMuseSession: () -> Unit = {},
+    onUpdateMuseUrl: (String) -> Unit = {},
+    onMusePanelOpened: () -> Unit = {},
+    onSendPromptToMuse: (String) -> Unit = {},
+    onOpenMcpBridge: () -> Unit = {},
     onClose: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -215,6 +230,8 @@ fun AgentPanelOverlay(
     var dragAccumulator by remember { mutableFloatStateOf(0f) }
     var showAuditDialog by remember { mutableStateOf(false) }
     var showAddRecipeDialog by remember { mutableStateOf(false) }
+    var showMuseDialog by remember { mutableStateOf(false) }
+    var showMuseLivePane by remember { mutableStateOf(false) }
     var speakingMessageId by remember { mutableStateOf<String?>(null) }
     var ttsReady by remember { mutableStateOf(false) }
 
@@ -627,6 +644,110 @@ fun AgentPanelOverlay(
                             .fillMaxWidth()
                             .height(bodyHeight)
                     ) {
+                        // Sleek Agent vs Muse Live switcher right under header
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 3.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Surface(
+                                onClick = { showMuseLivePane = false },
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (!showMuseLivePane) {
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainerLow
+                                },
+                                border = BorderStroke(
+                                    0.8.dp,
+                                    if (!showMuseLivePane) MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
+                                    else MaterialTheme.colorScheme.outlineVariant
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("agent_tab_builtin")
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(vertical = 6.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "Pip Pip Agent",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = if (!showMuseLivePane) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                            Surface(
+                                onClick = {
+                                    showMuseLivePane = true
+                                    onMusePanelOpened()
+                                    if (detent == AgentSheetDetent.MINIMIZED) {
+                                        detent = AgentSheetDetent.COMPACT
+                                    }
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (showMuseLivePane) {
+                                    SafeGreen.copy(alpha = 0.18f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainerLow
+                                },
+                                border = BorderStroke(
+                                    0.8.dp,
+                                    if (showMuseLivePane) SafeGreen.copy(alpha = 0.8f)
+                                    else MaterialTheme.colorScheme.outlineVariant
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("agent_tab_muse_live")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                if (mcpStatus == McpConnectionStatus.ONLINE) SafeGreen
+                                                else MaterialTheme.colorScheme.primary
+                                            )
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "Muse Live",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = if (showMuseLivePane) SafeGreen
+                                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+
+                        if (showMuseLivePane) {
+                            MuseWebPanelHost(
+                                session = museWebSession,
+                                museWebUrl = museWebUrl,
+                                mcpStatus = mcpStatus,
+                                onEnsureSession = onEnsureMuseSession,
+                                onSleepSession = onSleepMuseSession,
+                                onUpdateMuseUrl = onUpdateMuseUrl,
+                                onOpenMcpBridge = onOpenMcpBridge,
+                                onOpenDispatchDialog = { showMuseDialog = true },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth()
+                            )
+                        } else {
                         // Segmented mode selector (sleek & compact)
                         AgentModeSegmentedBar(
                             selectedMode = selectedMode,
@@ -643,6 +764,55 @@ fun AgentPanelOverlay(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            Surface(
+                                onClick = {
+                                    showMuseLivePane = true
+                                    onMusePanelOpened()
+                                },
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (mcpStatus == McpConnectionStatus.ONLINE) {
+                                    SafeGreen.copy(alpha = 0.16f)
+                                } else {
+                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
+                                },
+                                border = BorderStroke(
+                                    0.8.dp,
+                                    if (mcpStatus == McpConnectionStatus.ONLINE) {
+                                        SafeGreen.copy(alpha = 0.7f)
+                                    } else {
+                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                                    }
+                                ),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("agent_muse_mcp_chip")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                if (mcpStatus == McpConnectionStatus.ONLINE) SafeGreen
+                                                else MaterialTheme.colorScheme.primary
+                                            )
+                                    )
+                                    Text(
+                                        text = "Muse",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = if (mcpStatus == McpConnectionStatus.ONLINE) {
+                                            SafeGreen
+                                        } else {
+                                            MaterialTheme.colorScheme.onPrimaryContainer
+                                        },
+                                        maxLines = 1
+                                    )
+                                }
+                            }
                             CompactToolPill(
                                 label = "DOM",
                                 icon = Icons.Default.DocumentScanner,
@@ -1021,6 +1191,7 @@ fun AgentPanelOverlay(
                                 }
                             }
                         }
+                        }
                     }
                 }
 
@@ -1102,7 +1273,8 @@ fun AgentPanelOverlay(
                     )
                 }
 
-                // ALWAYS-VISIBLE Glassmorphic Input & Send Dock Bar (visible in MINIMIZED, COMPACT, and EXPANDED!)
+                // ALWAYS-VISIBLE Glassmorphic Input & Send Dock Bar (hidden when Muse Live web chat has focus!)
+                if (!showMuseLivePane || detent == AgentSheetDetent.MINIMIZED) {
                 val inputBorderColor = when {
                     inputFocused -> MaterialTheme.colorScheme.primary.copy(alpha = 0.85f)
                     inputText.isNotBlank() -> MaterialTheme.colorScheme.primary.copy(alpha = 0.50f)
@@ -1233,6 +1405,7 @@ fun AgentPanelOverlay(
                         }
                     }
                 }
+                }
             }
         }
     }
@@ -1258,6 +1431,38 @@ fun AgentPanelOverlay(
                 showAddRecipeDialog = false
             },
             onDismiss = { showAddRecipeDialog = false }
+        )
+    }
+
+    if (showMuseDialog) {
+        AgentMuseDispatchDialog(
+            initialPrompt = inputText,
+            mcpStatus = mcpStatus,
+            mcpEndpointConfigured = mcpEndpointConfigured,
+            activePageUrl = activePageUrl,
+            activePageTitle = activePageTitle,
+            onQueueToBridge = { prompt ->
+                onSendPromptToMuse(prompt)
+                inputText = ""
+                showMuseDialog = false
+            },
+            onShareToApp = { prompt ->
+                val shareText = McpBridgeLogic.formatMuseShareMessage(prompt, activePageUrl, activePageTitle)
+                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_TEXT, shareText)
+                }
+                runCatching {
+                    context.startActivity(Intent.createChooser(shareIntent, "Send to Muse / WhatsApp"))
+                }
+                inputText = ""
+                showMuseDialog = false
+            },
+            onOpenSettings = {
+                showMuseDialog = false
+                onOpenMcpBridge()
+            },
+            onDismiss = { showMuseDialog = false }
         )
     }
 }
@@ -1759,6 +1964,109 @@ private fun AddAgentRecipeDialog(
                 modifier = Modifier.testTag("recipe_save_confirm_button")
             ) {
                 Text("Save")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}
+
+@Composable
+private fun AgentMuseDispatchDialog(
+    initialPrompt: String,
+    mcpStatus: McpConnectionStatus,
+    mcpEndpointConfigured: Boolean,
+    activePageUrl: String,
+    activePageTitle: String,
+    onQueueToBridge: (String) -> Unit,
+    onShareToApp: (String) -> Unit,
+    onOpenSettings: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    var prompt by remember { mutableStateOf(initialPrompt) }
+    val statusColor = when (mcpStatus) {
+        McpConnectionStatus.ONLINE -> SafeGreen
+        McpConnectionStatus.CONNECTING -> MaterialTheme.colorScheme.primary
+        McpConnectionStatus.PAUSED -> WarningAmber
+        McpConnectionStatus.ERROR -> ShieldRed
+        McpConnectionStatus.OFFLINE -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("Send to Muse (MCP)")
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = statusColor.copy(alpha = 0.16f)
+                ) {
+                    Text(
+                        text = mcpStatus.label,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = statusColor,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                    )
+                }
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = if (mcpEndpointConfigured) {
+                        "Queue your instruction to the Render MCP bridge (Muse runs it via check_pending_prompt) or share directly to Muse / WhatsApp for instant execution on Pip Pip."
+                    } else {
+                        "No Render bridge URL set yet. Configure chrome://mcp-bridge for queueing, or share straight to Muse / WhatsApp."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = prompt,
+                    onValueChange = { prompt = it },
+                    label = { Text("Instruction for Muse") },
+                    placeholder = { Text("Read this page and summarize the key points...") },
+                    minLines = 2,
+                    maxLines = 4,
+                    modifier = Modifier.fillMaxWidth().testTag("muse_prompt_input")
+                )
+                if (McpBridgeLogic.isSafeNavigationUrl(activePageUrl)) {
+                    Text(
+                        text = "Active tab: ${activePageTitle.ifBlank { McpBridgeLogic.extractHostLabel(activePageUrl) }}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                OutlinedButton(
+                    onClick = { onShareToApp(prompt.trim()) },
+                    enabled = prompt.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth().testTag("muse_share_whatsapp_button")
+                ) {
+                    Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Send via Muse / WhatsApp (Instant)")
+                }
+                TextButton(
+                    onClick = onOpenSettings,
+                    modifier = Modifier.align(Alignment.End).testTag("muse_bridge_settings_button")
+                ) {
+                    Text("Bridge Settings")
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onQueueToBridge(prompt.trim()) },
+                enabled = prompt.isNotBlank() && mcpEndpointConfigured,
+                modifier = Modifier.testTag("muse_queue_send_button")
+            ) {
+                Text("Queue to Bridge")
             }
         },
         dismissButton = {

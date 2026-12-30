@@ -3004,6 +3004,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private var pendingMcpDecision: CompletableDeferred<Boolean>? = null
     private var mcpReconnectJob: Job? = null
     private var mcpWakeJob: Job? = null
+    private val _museWebSession = MutableStateFlow<GeckoSession?>(null)
+    val museWebSession: StateFlow<GeckoSession?> = _museWebSession.asStateFlow()
     private var mcpReconnectAttempt: Int = 0
     private var mcpManualDisconnect: Boolean = true
     private var mcpUserStoppedThisSession: Boolean = false
@@ -3023,6 +3025,49 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun setMcpVaultMasking(enabled: Boolean) = updateMcpConfig { it.copy(vaultMaskingEnabled = enabled) }
     fun setMcpAllowBackground(enabled: Boolean) = updateMcpConfig { it.copy(allowBackgroundBridge = enabled) }
     fun setMcpAutoWakeOnLaunch(enabled: Boolean) = updateMcpConfig { it.copy(autoWakeOnLaunch = enabled) }
+    fun setMuseWebUrl(rawUrl: String) = updateMcpConfig {
+        it.copy(museWebUrl = McpBridgeLogic.normalizeMuseWebUrl(rawUrl))
+    }
+
+    /**
+     * Lazily creates the isolated GeckoSession used for the embedded Muse Live chat inside
+     * the Agent Panel. Deliberately NOT stored in `uiState.tabs` or `sessions` so MCP browser
+     * tools can never read or click Muse's own login/chat DOM.
+     */
+    fun ensureMuseWebSession() {
+        val state = _uiState.value
+        val existing = _museWebSession.value
+        if (existing != null) {
+            existing.setActive(true)
+            return
+        }
+        val targetUrl = McpBridgeLogic.normalizeMuseWebUrl(state.mcpBridge.config.museWebUrl)
+        val created = GeckoEngine.createSession(
+            context = getApplication(),
+            settings = state.settings,
+            isIncognito = false,
+            isDesktopSite = false
+        )
+        created.loadUri(targetUrl)
+        _museWebSession.value = created
+    }
+
+    /** Destroys the embedded Muse Live GeckoSession to reclaim RAM on 4GB devices. */
+    fun sleepMuseWebSession() {
+        val current = _museWebSession.value ?: return
+        _museWebSession.value = null
+        GeckoEngine.detachSession(current)
+    }
+
+    /** Wakes the Render MCP bridge automatically when the user opens Muse Live in Agent Panel. */
+    fun onMusePanelOpened() {
+        val bridge = _uiState.value.mcpBridge
+        if (bridge.config.endpointUrl.isNotBlank() &&
+            (bridge.status == McpConnectionStatus.OFFLINE || bridge.status == McpConnectionStatus.ERROR)
+        ) {
+            wakeMcpServerAndConnect(bridge.config.endpointUrl)
+        }
+    }
 
     /**
      * Wakes a sleeping Render free-tier bridge via an unauthenticated GET /health ping,
@@ -3082,6 +3127,92 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         )
                     )
                 }
+            }
+        }
+    }
+
+    /**
+     * Queues an instruction from the Agent Panel onto the authenticated Render MCP bridge (`/prompt`).
+     * Muse picks it up via `check_pending_prompt`, executes browser tools on Pip Pip, and reports back
+     * via `complete_pending_prompt` (live `prompt/status` notification).
+     */
+    fun sendPromptToMuse(rawPrompt: String) {
+        val cleanPrompt = rawPrompt.trim().take(2000)
+        if (cleanPrompt.isEmpty()) return
+        val state = _uiState.value
+        val config = state.mcpBridge.config
+        val promptUrl = McpBridgeLogic.buildPromptQueueUrl(config.endpointUrl)
+        val activeTab = state.activeTab
+
+        appendAgentMessage(role = "user", text = cleanPrompt, badge = "→ Muse")
+        if (promptUrl == null || config.token.isBlank()) {
+            appendAgentMessage(
+                role = "system",
+                text = "Render MCP bridge is not configured yet. Set your wss://.../ws URL in chrome://mcp-bridge or use 'Share to Muse / WhatsApp'.",
+                badge = "Muse"
+            )
+            return
+        }
+
+        // Ensure WebSocket bridge wakes/connects so Muse can run tools & push live updates back.
+        if (state.mcpBridge.status == McpConnectionStatus.OFFLINE || state.mcpBridge.status == McpConnectionStatus.ERROR) {
+            wakeMcpServerAndConnect(config.endpointUrl)
+        }
+
+        viewModelScope.launch {
+            val payload = JSONObject()
+                .put("prompt", cleanPrompt)
+                .put("activeUrl", if (McpBridgeLogic.isSafeNavigationUrl(activeTab.url)) activeTab.url else "")
+                .put("activeTitle", activeTab.title.take(120))
+                .toString()
+
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val conn = (java.net.URL(promptUrl).openConnection() as java.net.HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        doOutput = true
+                        instanceFollowRedirects = false
+                        connectTimeout = 10_000
+                        readTimeout = 50_000
+                        setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                        setRequestProperty("Accept", "application/json")
+                        setRequestProperty("Authorization", "Bearer ${config.token.replace(Regex("[\\r\\n]"), "").trim()}")
+                    }
+                    try {
+                        conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+                        val code = conn.responseCode
+                        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                        val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                        code to body
+                    } finally {
+                        conn.disconnect()
+                    }
+                }
+            }
+
+            result.onSuccess { (code, body) ->
+                if (code in 200..299) {
+                    val pid = runCatching { JSONObject(body).optString("id") }.getOrDefault("").ifBlank { "queued" }
+                    recordMcpActivity("prompt_queue", McpBridgeLogic.extractHostLabel(activeTab.url), "queued $pid", McpActivityStatus.OK)
+                    appendAgentMessage(
+                        role = "agent",
+                        text = "Muse queue-তে পাঠানো হয়েছে (#$pid)। এখন Muse-এ \"run my Pip Pip task\" বলুন (অথবা শিডিউলড টাস্ক চালু থাকলে নিজেই নেবে)। তাৎক্ষণিক চালাতে চাইলে Share to Muse / WhatsApp ব্যবহার করুন।",
+                        badge = "Muse MCP"
+                    )
+                } else {
+                    val msg = if (code == 401 || code == 403) {
+                        "Token rejected ($code). Check PIP_PIP_BRIDGE_TOKEN in Render."
+                    } else {
+                        "Server returned HTTP $code while queuing prompt."
+                    }
+                    appendAgentMessage(role = "system", text = msg, badge = "Muse")
+                }
+            }.onFailure { err ->
+                appendAgentMessage(
+                    role = "system",
+                    text = "Could not reach Render bridge (${err.message?.take(80) ?: "network error"}). Try again or use Share to Muse / WhatsApp.",
+                    badge = "Muse"
+                )
             }
         }
     }
@@ -3432,6 +3563,26 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
         // Standard MCP lifecycle & discovery methods
         if (method == "notifications/initialized") return
+        if (method == "prompt/status") {
+            val params = json.optJSONObject("params") ?: JSONObject()
+            val promptId = params.optString("id").trim()
+            val pStatus = params.optString("status").trim().lowercase()
+            val summary = params.optString("summary").trim()
+            if (pStatus == "picked_up") {
+                appendAgentMessage(
+                    role = "system",
+                    text = "Muse আপনার নির্দেশ (#$promptId) গ্রহণ করেছে — ব্রাউজারে কাজ শুরু হচ্ছে…",
+                    badge = "Muse MCP"
+                )
+            } else if (pStatus == "completed") {
+                appendAgentMessage(
+                    role = "agent",
+                    text = summary.ifBlank { "Muse আপনার নির্দেশ (#$promptId) সম্পন্ন করেছে।" },
+                    badge = "Muse MCP"
+                )
+            }
+            return
+        }
         if (method == "initialize") {
             val reqVersion = json.optJSONObject("params")?.optString("protocolVersion")?.ifBlank { null }
                 ?: "2024-11-05"
@@ -3464,7 +3615,19 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
 
         val state = _uiState.value
-        val activeUrl = state.activeTab.url
+        val requestedTabId = args.optString("tabId").trim()
+        val resolvedTab = if (requestedTabId.isNotEmpty()) {
+            state.tabs.find { it.id == requestedTabId }
+        } else {
+            state.activeTab
+        }
+        if (requestedTabId.isNotEmpty() && resolvedTab == null && toolName != "list_tabs") {
+            recordMcpActivity(toolName, "tab", "unknown tabId", McpActivityStatus.ERROR)
+            transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32004, "Browser tab '$requestedTabId' not found."))
+            return
+        }
+        val targetTab = resolvedTab ?: state.activeTab
+        val activeUrl = targetTab.url
         val activeHost = McpBridgeLogic.extractHostLabel(activeUrl)
         val targetUrl = args.optString("url").trim()
         val effectiveHost = if (toolName == "open_url" || toolName == "navigate") {
@@ -3486,7 +3649,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             return
         }
 
-        // Enforce "Never Run Agent Here" domain blocklist on both active and target URLs
+        // Enforce "Never Run Agent Here" domain blocklist on both active/target tab and navigation URLs
         val blocked = AgentWorkflowTools.isDomainBlockedByUser(activeUrl, state.settings.agentBlockedDomains) ||
             (targetUrl.isNotEmpty() && AgentWorkflowTools.isDomainBlockedByUser(targetUrl, state.settings.agentBlockedDomains))
         if (blocked && toolName != "list_tabs" && toolName != "get_active_tab") {
@@ -3576,16 +3739,22 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val profile = state.autofillProfile
         fun redact(s: String): String = if (maskSecrets) AgentAutofillLogic.redactVaultSecrets(s, profile) else s
 
-        val session = getActiveSession()
+        val requestedTabId = args.optString("tabId").trim()
+        val targetTab = if (requestedTabId.isNotEmpty()) {
+            state.tabs.find { it.id == requestedTabId }
+        } else {
+            state.activeTab
+        } ?: state.activeTab
+        // Strictly resolves only main browser tab sessions; embedded Muse Live session is never exposed.
+        val session = sessions[targetTab.id] ?: if (requestedTabId.isEmpty()) getActiveSession() else null
         when (toolName) {
             "get_active_tab" -> {
-                val tab = state.activeTab
                 val res = JSONObject()
-                    .put("id", tab.id)
-                    .put("url", tab.url)
-                    .put("title", redact(tab.title))
-                    .put("isLoading", tab.isLoading)
-                updateMcpActivityStatus(logId, McpActivityStatus.OK, "active tab")
+                    .put("id", targetTab.id)
+                    .put("url", targetTab.url)
+                    .put("title", redact(targetTab.title))
+                    .put("isLoading", targetTab.isLoading)
+                updateMcpActivityStatus(logId, McpActivityStatus.OK, if (requestedTabId.isEmpty()) "active tab" else "tab ${targetTab.id.take(6)}")
                 transport.sendText(McpBridgeLogic.buildJsonRpcResult(id, res))
             }
             "list_tabs" -> {
@@ -3609,9 +3778,19 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32602, "Only http:// and https:// URLs are allowed."))
                     return
                 }
-                withContext(Dispatchers.Main) { navigate(url) }
+                withContext(Dispatchers.Main) {
+                    if (requestedTabId.isNotEmpty()) {
+                        selectTab(targetTab.id)
+                    }
+                    navigate(url)
+                }
                 updateMcpActivityStatus(logId, McpActivityStatus.OK, "opened")
-                transport.sendText(McpBridgeLogic.buildJsonRpcResult(id, JSONObject().put("ok", true).put("url", url)))
+                transport.sendText(
+                    McpBridgeLogic.buildJsonRpcResult(
+                        id,
+                        JSONObject().put("ok", true).put("tabId", targetTab.id).put("url", url)
+                    )
+                )
             }
             "snapshot" -> {
                 if (session == null) {
@@ -3805,6 +3984,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         handoverWatchJob?.cancel()
         activeBgSessions.forEach { GeckoEngine.detachSession(it) }
         activeBgSessions.clear()
+        _museWebSession.value?.let { GeckoEngine.detachSession(it) }
+        _museWebSession.value = null
         sessions.values.forEach { GeckoEngine.detachSession(it) }
         sessions.clear()
         savedSessionStates.clear()
