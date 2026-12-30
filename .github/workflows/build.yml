@@ -52,6 +52,13 @@ jobs:
         run: |
           ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace 2>&1 | tee -a "$LOG_FILE"
 
+      - name: Materialize debug keystore from base64 (for fallback/debug signing)
+        run: |
+          if [ ! -f debug.keystore ] && [ -f debug.keystore.base64 ]; then
+            tr -d '\r\n' < debug.keystore.base64 | base64 -d > debug.keystore
+            chmod 600 debug.keystore
+          fi
+
       - name: Decode pinned release keystore (optional)
         if: ${{ github.event_name != 'pull_request' }}
         env:
