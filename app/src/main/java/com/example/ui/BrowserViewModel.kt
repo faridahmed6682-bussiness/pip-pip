@@ -65,6 +65,7 @@ import com.example.mcp.McpBridgeLogic
 import com.example.mcp.McpBridgeUiState
 import com.example.mcp.McpBridgeVault
 import com.example.mcp.McpConnectionStatus
+import com.example.mcp.McpKeepAliveService
 import com.example.mcp.McpToolKind
 import com.example.mcp.McpWebSocketTransport
 import com.example.mcp.PendingMcpApproval
@@ -240,6 +241,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     mcpBridge = state.mcpBridge.copy(config = mcpConfig),
                     initialized = true
                 )
+            }
+            McpKeepAliveService.actionListener = { action ->
+                viewModelScope.launch(Dispatchers.Main) {
+                    when (action) {
+                        McpKeepAliveService.ACTION_TOGGLE_PAUSE -> toggleMcpPause()
+                        McpKeepAliveService.ACTION_DISCONNECT -> disconnectMcpBridge("Disconnected from notification")
+                        McpKeepAliveService.ACTION_TIMEOUT -> disconnectMcpBridge("Background session hit Android limit — tap Connect")
+                    }
+                }
             }
             if (mcpConfig.autoWakeOnLaunch && mcpConfig.endpointUrl.isNotBlank()) {
                 wakeMcpServerAndConnect(mcpConfig.endpointUrl)
@@ -876,6 +886,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(isOffline = offline) }
         if (wasOffline && !offline) {
             autoLoadPendingOfflineQueue()
+            onMcpNetworkRestored()
         }
     }
 
@@ -3023,7 +3034,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun setMcpAutoAllowRead(enabled: Boolean) = updateMcpConfig { it.copy(autoAllowReadTools = enabled) }
     fun setMcpAlwaysAskWrite(enabled: Boolean) = updateMcpConfig { it.copy(alwaysAskWriteActions = enabled) }
     fun setMcpVaultMasking(enabled: Boolean) = updateMcpConfig { it.copy(vaultMaskingEnabled = enabled) }
-    fun setMcpAllowBackground(enabled: Boolean) = updateMcpConfig { it.copy(allowBackgroundBridge = enabled) }
+    fun setMcpAllowBackground(enabled: Boolean) {
+        updateMcpConfig { it.copy(allowBackgroundBridge = enabled) }
+        syncMcpKeepAliveService()
+    }
     fun setMcpAutoWakeOnLaunch(enabled: Boolean) = updateMcpConfig { it.copy(autoWakeOnLaunch = enabled) }
     fun setMuseWebUrl(rawUrl: String) = updateMcpConfig {
         it.copy(museWebUrl = McpBridgeLogic.normalizeMuseWebUrl(rawUrl))
@@ -3252,6 +3266,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     )
                 )
             }
+            syncMcpKeepAliveService()
             return
         }
         val bridgeConfig = _uiState.value.mcpBridge.config
@@ -3269,6 +3284,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     )
                 )
             }
+            syncMcpKeepAliveService()
             delay(delayMs)
             if (!mcpManualDisconnect) {
                 if (bridgeConfig.autoWakeOnLaunch && McpBridgeLogic.buildHealthCheckUrl(endpoint) != null) {
@@ -3346,6 +3362,22 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                                 statusDetail = "Connected to ${endpoint.host}"
                             )
                         )
+                    }
+                    syncMcpKeepAliveService()
+                }
+            },
+            onHeartbeat = { rttMs ->
+                viewModelScope.launch(Dispatchers.Main) {
+                    if (mcpTransport !== transport) return@launch
+                    val cur = _uiState.value.mcpBridge
+                    if (cur.status == McpConnectionStatus.ONLINE) {
+                        _uiState.update {
+                            it.copy(
+                                mcpBridge = it.mcpBridge.copy(
+                                    statusDetail = "Connected to ${endpoint.host} · ${rttMs}ms"
+                                )
+                            )
+                        }
                     }
                 }
             },
@@ -3427,6 +3459,49 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 )
             )
         }
+        syncMcpKeepAliveService()
+    }
+
+    private fun onMcpNetworkRestored() {
+        val bridge = _uiState.value.mcpBridge
+        if (bridge.config.endpointUrl.isBlank() || mcpUserStoppedThisSession || mcpManualDisconnect) return
+        if (bridge.status == McpConnectionStatus.OFFLINE || bridge.status == McpConnectionStatus.ERROR) {
+            mcpReconnectAttempt = 0
+            mcpReconnectJob?.cancel()
+            mcpReconnectJob = null
+            if (bridge.config.autoWakeOnLaunch && McpBridgeLogic.buildHealthCheckUrl(bridge.config.endpointUrl) != null) {
+                wakeMcpServerAndConnect(bridge.config.endpointUrl, resetAttempt = true)
+            } else {
+                connectMcpBridge(bridge.config.endpointUrl, isAutoReconnect = true)
+            }
+        }
+    }
+
+    private fun syncMcpKeepAliveService() {
+        val bridge = _uiState.value.mcpBridge
+        val isRetrying = bridge.status == McpConnectionStatus.ERROR &&
+            !mcpManualDisconnect && !mcpUserStoppedThisSession && bridge.config.endpointUrl.isNotBlank()
+        val shouldKeepAlive = bridge.config.allowBackgroundBridge &&
+            (bridge.status == McpConnectionStatus.ONLINE ||
+                bridge.status == McpConnectionStatus.PAUSED ||
+                bridge.status == McpConnectionStatus.CONNECTING ||
+                isRetrying)
+        if (shouldKeepAlive) {
+            val host = McpBridgeLogic.extractHostLabel(bridge.config.endpointUrl).ifBlank { "server" }
+            val text = when {
+                bridge.status == McpConnectionStatus.PAUSED -> "Paused — remote commands blocked ($host)"
+                bridge.status == McpConnectionStatus.CONNECTING -> "Connecting to $host…"
+                isRetrying -> "Reconnecting to $host…"
+                else -> bridge.statusDetail.ifBlank { "Connected to $host" }
+            }
+            McpKeepAliveService.startOrUpdate(
+                context = getApplication(),
+                statusText = text,
+                isPaused = bridge.status == McpConnectionStatus.PAUSED
+            )
+        } else {
+            McpKeepAliveService.stop(getApplication())
+        }
     }
 
     fun toggleMcpPause() {
@@ -3455,6 +3530,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
         }
+        syncMcpKeepAliveService()
     }
 
     fun takeControlFromMcp() {
@@ -3525,6 +3601,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         ) {
             wakeMcpServerAndConnect(bridge.config.endpointUrl)
         }
+        syncMcpKeepAliveService()
     }
 
     private fun recordMcpActivity(tool: String, host: String, summary: String, status: McpActivityStatus): String {
@@ -3978,6 +4055,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         mcpReconnectJob = null
         pendingMcpDecision?.complete(false)
         pendingMcpDecision = null
+        McpKeepAliveService.actionListener = null
+        McpKeepAliveService.stop(getApplication())
         mcpTransport?.close("App closed")
         mcpTransport = null
         agentJob?.cancel()

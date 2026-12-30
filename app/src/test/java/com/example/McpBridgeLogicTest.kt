@@ -209,5 +209,23 @@ class McpBridgeLogicTest {
             )
         }
     }
+
+    @Test
+    fun isPongTimedOut_tracksInboundAndTimeoutAccurately() {
+        val sentAt = 10_000L
+        assertFalse(McpBridgeLogic.isPongTimedOut(awaitingPong = false, lastPingSentAtMs = sentAt, lastInboundAtMs = 0L, nowMs = 60_000L))
+        assertFalse(McpBridgeLogic.isPongTimedOut(awaitingPong = true, lastPingSentAtMs = sentAt, lastInboundAtMs = 0L, nowMs = sentAt + 20_000L))
+        assertFalse(McpBridgeLogic.isPongTimedOut(awaitingPong = true, lastPingSentAtMs = sentAt, lastInboundAtMs = sentAt + 500L, nowMs = sentAt + 40_000L))
+        assertTrue(McpBridgeLogic.isPongTimedOut(awaitingPong = true, lastPingSentAtMs = sentAt, lastInboundAtMs = sentAt - 1L, nowMs = sentAt + 26_000L))
+    }
+
+    @Test
+    fun parseCloseFrameReason_extractsCloseCodeAndMessage() {
+        assertEquals("Server disconnected", McpBridgeLogic.parseCloseFrameReason(ByteArray(0)))
+        val unauth = byteArrayOf(0x11, 0x31) // 4401
+        assertEquals("Server closed (4401)", McpBridgeLogic.parseCloseFrameReason(unauth))
+        val withReason = byteArrayOf(0x03, 0xE8.toByte()) + "Replaced".toByteArray(Charsets.UTF_8)
+        assertEquals("Server closed (1000): Replaced", McpBridgeLogic.parseCloseFrameReason(withReason))
+    }
 }
 

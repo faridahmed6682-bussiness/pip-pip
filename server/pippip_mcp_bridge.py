@@ -50,6 +50,7 @@ MAX_PAYLOAD_BYTES = 4 * 1024 * 1024  # Matches McpWebSocketTransport.MAX_FRAME_B
 MAX_PROMPT_BODY_BYTES = 16 * 1024
 MAX_PROMPT_CHARS = 2000
 MAX_PROMPT_QUEUE = 20
+PING_TIMEOUT_SECONDS = 15.0
 ALLOWED_KEYS = {"Enter", "Escape", "Tab", "Backspace", "ArrowDown", "ArrowUp"}
 ALLOWED_SCROLL_DIRS = {"down", "up", "top", "bottom"}
 
@@ -136,14 +137,21 @@ class AndroidBridgeHub:
     _conn: _AsyncSendAdapter | None = None
     _next_id: int = 1
     _next_prompt_id: int = 1
-    _pending: dict[int, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)
+    _pending: dict[int, tuple[asyncio.Future[dict[str, Any]], _AsyncSendAdapter]] = field(default_factory=dict)
     _prompt_queue: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=MAX_PROMPT_QUEUE))
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _client_info: dict[str, Any] = field(default_factory=dict)
+    _last_seen_at: float = 0.0
 
     @property
     def is_connected(self) -> bool:
         return self._conn is not None
+
+    @property
+    def last_seen_seconds_ago(self) -> float | None:
+        if self._conn is None or self._last_seen_at <= 0:
+            return None
+        return round(max(0.0, time.time() - self._last_seen_at), 1)
 
     def is_authorized(self, auth_header: str) -> bool:
         presented = _extract_bearer_value(auth_header)
@@ -168,6 +176,12 @@ class AndroidBridgeHub:
         async with self._lock:
             old_conn = self._conn
             self._conn = adapter
+            self._last_seen_at = time.time()
+            if old_conn is not None and old_conn is not adapter:
+                self._fail_pending_for(
+                    old_conn,
+                    "Pip Pip Android reconnected; please retry this tool call.",
+                )
         if old_conn is not None and old_conn is not adapter:
             logger.info("Replacing previous Pip Pip Android connection")
             try:
@@ -178,14 +192,17 @@ class AndroidBridgeHub:
 
     async def unregister_connection(self, adapter: _AsyncSendAdapter) -> None:
         async with self._lock:
+            # Always fail pending calls owned by this adapter even if a newer connection replaced it.
+            self._fail_pending_for(adapter, "Pip Pip Android disconnected.")
             if self._conn is adapter:
                 self._conn = None
-                self._fail_all_pending("Pip Pip Android disconnected.")
+                self._last_seen_at = 0.0
 
     async def handle_text_message(self, raw: str) -> None:
         if len(raw.encode("utf-8")) > MAX_PAYLOAD_BYTES:
             logger.warning("Dropping oversized frame from Android client")
             return
+        self._last_seen_at = time.time()
         try:
             msg = json.loads(raw)
         except json.JSONDecodeError:
@@ -211,6 +228,9 @@ class AndroidBridgeHub:
                 )
             return
 
+        if msg.get("method") == "bridge/pong":
+            return
+
         req_id = msg.get("id")
         if req_id is None:
             return
@@ -219,9 +239,11 @@ class AndroidBridgeHub:
         except (TypeError, ValueError):
             return
 
-        fut = self._pending.pop(key, None)
-        if fut is not None and not fut.done():
-            fut.set_result(msg)
+        entry = self._pending.pop(key, None)
+        if entry is not None:
+            fut, _ = entry
+            if not fut.done():
+                fut.set_result(msg)
 
     async def handle_websockets_conn(self, conn: Any) -> None:
         import websockets
@@ -283,10 +305,19 @@ class AndroidBridgeHub:
             await self.unregister_connection(adapter)
 
     def _fail_all_pending(self, reason: str) -> None:
-        for _, fut in list(self._pending.items()):
+        for _, (fut, _) in list(self._pending.items()):
             if not fut.done():
                 fut.set_exception(RuntimeError(reason))
         self._pending.clear()
+
+    def _fail_pending_for(self, adapter: _AsyncSendAdapter, reason: str) -> None:
+        stale_ids = [req_id for req_id, (_, owner) in self._pending.items() if owner is adapter]
+        for req_id in stale_ids:
+            entry = self._pending.pop(req_id, None)
+            if entry is not None:
+                fut, _ = entry
+                if not fut.done():
+                    fut.set_exception(RuntimeError(reason))
 
     async def notify_android(self, method: str, params: dict[str, Any]) -> None:
         async with self._lock:
@@ -297,7 +328,8 @@ class AndroidBridgeHub:
         try:
             await conn.send(json.dumps(payload, separators=(",", ":")))
         except Exception as exc:
-            logger.debug("Could not deliver notification %s to Android: %s", method, exc)
+            logger.warning("Could not deliver notification %s to Android (%s); clearing dead socket", method, exc)
+            await self.unregister_connection(conn)
 
     async def enqueue_prompt(self, prompt: str, active_url: str = "", active_title: str = "") -> dict[str, Any]:
         clean_prompt = prompt.strip()[:MAX_PROMPT_CHARS]
@@ -366,7 +398,17 @@ class AndroidBridgeHub:
     def pending_prompt_count(self) -> int:
         return sum(1 for item in self._prompt_queue if item.get("status") == "pending")
 
-    async def call_tool(self, tool_name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def call_tool(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any] | None = None,
+        timeout_override: float | None = None,
+    ) -> dict[str, Any]:
+        effective_timeout = (
+            float(timeout_override)
+            if timeout_override is not None and timeout_override > 0
+            else self.timeout_seconds
+        )
         async with self._lock:
             conn = self._conn
             if conn is None:
@@ -377,7 +419,7 @@ class AndroidBridgeHub:
             self._next_id += 1
             loop = asyncio.get_running_loop()
             fut: asyncio.Future[dict[str, Any]] = loop.create_future()
-            self._pending[req_id] = fut
+            self._pending[req_id] = (fut, conn)
 
         payload = {
             "jsonrpc": "2.0",
@@ -390,10 +432,18 @@ class AndroidBridgeHub:
         }
         try:
             await conn.send(json.dumps(payload, separators=(",", ":")))
-            response = await asyncio.wait_for(fut, timeout=self.timeout_seconds)
+        except Exception as exc:
+            self._pending.pop(req_id, None)
+            await self.unregister_connection(conn)
+            raise RuntimeError(
+                f"Pip Pip Android connection lost while sending '{tool_name}'. Please retry once reconnected."
+            ) from exc
+
+        try:
+            response = await asyncio.wait_for(fut, timeout=effective_timeout)
         except asyncio.TimeoutError as exc:
             self._pending.pop(req_id, None)
-            raise RuntimeError(f"Tool '{tool_name}' timed out after {self.timeout_seconds:.0f}s.") from exc
+            raise RuntimeError(f"Tool '{tool_name}' timed out after {effective_timeout:.0f}s.") from exc
         except Exception:
             self._pending.pop(req_id, None)
             raise
@@ -416,7 +466,7 @@ def build_mcp_server(hub: AndroidBridgeHub, host: str, port: int) -> FastMCP:
     @mcp.tool()
     async def ping() -> dict[str, Any]:
         """Check connectivity to the paired Pip Pip Android browser."""
-        return await hub.call_tool("ping")
+        return await hub.call_tool("ping", timeout_override=PING_TIMEOUT_SECONDS)
 
     def _with_tab_id(args: dict[str, Any], tab_id: str) -> dict[str, Any]:
         clean = tab_id.strip()
@@ -633,6 +683,7 @@ def _build_single_port_asgi_app(
                         "service": "pip-pip-mcp-bridge",
                         "ok": True,
                         "androidConnected": hub.is_connected,
+                        "lastSeenSecondsAgo": hub.last_seen_seconds_ago,
                         "pendingPrompts": hub.pending_prompt_count(),
                     },
                     head_only=head_only,
@@ -761,8 +812,8 @@ async def run_all() -> None:
             host=host,
             port=port,
             ws_max_size=MAX_PAYLOAD_BYTES,
-            ws_ping_interval=25.0,
-            ws_ping_timeout=25.0,
+            ws_ping_interval=20.0,
+            ws_ping_timeout=35.0,
             log_level=os.getenv("LOG_LEVEL", "info").lower(),
         )
         await uvicorn.Server(config).serve()
@@ -788,8 +839,8 @@ async def run_all() -> None:
         ws_port,
         process_request=hub.process_request,
         max_size=MAX_PAYLOAD_BYTES,
-        ping_interval=25,
-        ping_timeout=25,
+        ping_interval=20,
+        ping_timeout=35,
     ):
         logger.info("Android WebSocket bridge listening on ws://%s:%d%s", ws_host, ws_port, ws_path)
         if transport == "stdio":

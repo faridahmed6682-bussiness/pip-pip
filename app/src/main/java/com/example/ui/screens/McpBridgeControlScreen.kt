@@ -1,8 +1,14 @@
 package com.example.ui.screens
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -106,6 +112,21 @@ fun McpBridgeControlScreen(
         lastLoadedEndpoint = bridgeState.config.endpointUrl
     }
     var showBlocklistDialog by remember { mutableStateOf(false) }
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { /* Service runs regardless; granting lets notification & Pause/Disconnect actions show. */ }
+
+    fun ensureNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
 
     val statusColor = when (bridgeState.status) {
         McpConnectionStatus.ONLINE -> MintGreen
@@ -325,6 +346,9 @@ fun McpBridgeControlScreen(
                                     ) {
                                         onTogglePause()
                                     } else if (bridgeState.status != McpConnectionStatus.CONNECTING) {
+                                        if (bridgeState.config.allowBackgroundBridge) {
+                                            ensureNotificationPermissionIfNeeded()
+                                        }
                                         onConnect(endpointDraft)
                                     }
                                 },
@@ -401,9 +425,12 @@ fun McpBridgeControlScreen(
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         McpToggleRow(
                             title = "Allow Background Bridge",
-                            subtitle = "Keep bridge active when switching apps (auto-pauses in background when off).",
+                            subtitle = "Runs a quiet foreground notification so Android Doze won't kill pings when switching apps.",
                             checked = bridgeState.config.allowBackgroundBridge,
-                            onCheckedChange = onSetAllowBackground,
+                            onCheckedChange = { enabled ->
+                                if (enabled) ensureNotificationPermissionIfNeeded()
+                                onSetAllowBackground(enabled)
+                            },
                             tag = "mcp_toggle_background"
                         )
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)

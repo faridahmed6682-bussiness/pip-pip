@@ -91,8 +91,39 @@ object McpBridgeLogic {
 
     const val MAX_LOG_ENTRIES = 50
     const val DEFAULT_MUSE_WEB_URL = "https://muse.ai"
+    const val PING_INTERVAL_MS = 15_000L
+    const val PONG_TIMEOUT_MS = 25_000L
     private const val WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
     private val secureRandom = SecureRandom()
+
+    fun isPongTimedOut(
+        awaitingPong: Boolean,
+        lastPingSentAtMs: Long,
+        lastInboundAtMs: Long,
+        nowMs: Long,
+        pongTimeoutMs: Long = PONG_TIMEOUT_MS
+    ): Boolean {
+        if (!awaitingPong || lastPingSentAtMs <= 0L) return false
+        if (lastInboundAtMs >= lastPingSentAtMs) return false
+        return (nowMs - lastPingSentAtMs) > pongTimeoutMs
+    }
+
+    fun parseCloseFrameReason(payload: ByteArray): String {
+        if (payload.size < 2) return "Server disconnected"
+        val code = ((payload[0].toInt() and 0xFF) shl 8) or (payload[1].toInt() and 0xFF)
+        val reason = if (payload.size > 2) {
+            runCatching { String(payload, 2, payload.size - 2, Charsets.UTF_8).trim() }
+                .getOrDefault("")
+                .take(80)
+        } else {
+            ""
+        }
+        return if (reason.isNotEmpty()) {
+            "Server closed ($code): $reason"
+        } else {
+            "Server closed ($code)"
+        }
+    }
 
     private val READ_TOOLS = setOf(
         "read_page",

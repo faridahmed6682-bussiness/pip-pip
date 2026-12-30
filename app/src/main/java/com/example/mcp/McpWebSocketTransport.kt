@@ -31,7 +31,8 @@ class McpWebSocketTransport(
     private val onOpen: () -> Unit,
     private val onMessage: (String) -> Unit,
     private val onClosed: (String) -> Unit,
-    private val onFailure: (String) -> Unit
+    private val onFailure: (String) -> Unit,
+    private val onHeartbeat: (Long) -> Unit = {}
 ) {
     private val running = AtomicBoolean(false)
     private val writeLock = Any()
@@ -48,6 +49,15 @@ class McpWebSocketTransport(
 
     @Volatile
     private var pingThread: Thread? = null
+
+    @Volatile
+    private var lastInboundAtMs: Long = 0L
+
+    @Volatile
+    private var lastPingSentAtMs: Long = 0L
+
+    @Volatile
+    private var awaitingPong: Boolean = false
 
     fun connect() {
         if (!running.compareAndSet(false, true)) return
@@ -97,6 +107,8 @@ class McpWebSocketTransport(
 
     private fun openAndLoop() {
         val rawSocket = Socket()
+        rawSocket.tcpNoDelay = true
+        rawSocket.keepAlive = true
         rawSocket.connect(InetSocketAddress(endpoint.host, endpoint.port), CONNECT_TIMEOUT_MS)
         rawSocket.soTimeout = READ_TIMEOUT_MS
 
@@ -173,8 +185,12 @@ class McpWebSocketTransport(
             error("Invalid WebSocket handshake verification from server.")
         }
 
-        // Disable short read timeout once upgraded; keepalive pings manage liveness.
-        activeSocket.soTimeout = 0
+        // Keepalive ping/pong monitor handles half-open TCP detection; secondary soTimeout guards stuck reads.
+        activeSocket.soTimeout = SOCKET_IDLE_TIMEOUT_MS
+        val connectedAt = System.currentTimeMillis()
+        lastInboundAtMs = connectedAt
+        lastPingSentAtMs = connectedAt
+        awaitingPong = false
         onOpen()
         sendText(McpBridgeLogic.buildHelloMessage())
         startKeepalivePing()
@@ -218,6 +234,10 @@ class McpWebSocketTransport(
                 }
             }
 
+            // Any received frame proves the downstream link is still alive.
+            val nowMs = System.currentTimeMillis()
+            lastInboundAtMs = nowMs
+
             when (opcode) {
                 0x1, 0x0 -> { // text or continuation
                     if (fragmentBuffer.size() + payload.size > MAX_FRAME_BYTES) {
@@ -230,12 +250,20 @@ class McpWebSocketTransport(
                         onMessage(text)
                     }
                 }
-                0x9 -> { // ping -> respond with pong
+                0x9 -> { // ping -> respond immediately with pong echoing payload
                     runCatching { writeFrame(opcode = 0xA, payload = payload) }
                 }
-                0xA -> Unit // pong
-                0x8 -> { // close
-                    if (running.getAndSet(false)) onClosed("Server disconnected")
+                0xA -> { // pong -> clear pending watchdog and report RTT
+                    val sentAt = lastPingSentAtMs
+                    awaitingPong = false
+                    if (sentAt > 0L) {
+                        val rttMs = (nowMs - sentAt).coerceAtLeast(0L)
+                        onHeartbeat(rttMs)
+                    }
+                }
+                0x8 -> { // close -> preserve server close code (e.g. 4401 Unauthorized)
+                    val closeReason = McpBridgeLogic.parseCloseFrameReason(payload)
+                    if (running.getAndSet(false)) onClosed(closeReason)
                     return
                 }
                 else -> Unit // ignore binary/extension frames
@@ -306,9 +334,30 @@ class McpWebSocketTransport(
             {
                 while (running.get()) {
                     try {
-                        Thread.sleep(PING_INTERVAL_MS)
+                        Thread.sleep(PING_CHECK_INTERVAL_MS)
                         if (!running.get()) break
-                        writeFrame(opcode = 0x9, payload = ByteArray(0))
+                        val now = System.currentTimeMillis()
+                        if (
+                            McpBridgeLogic.isPongTimedOut(
+                                awaitingPong = awaitingPong,
+                                lastPingSentAtMs = lastPingSentAtMs,
+                                lastInboundAtMs = lastInboundAtMs,
+                                nowMs = now,
+                                pongTimeoutMs = McpBridgeLogic.PONG_TIMEOUT_MS
+                            )
+                        ) {
+                            if (running.getAndSet(false)) {
+                                onFailure("Connection lost (pong timeout)")
+                            }
+                            closeSocketQuietly()
+                            break
+                        }
+                        if (now - lastPingSentAtMs >= McpBridgeLogic.PING_INTERVAL_MS) {
+                            lastPingSentAtMs = now
+                            awaitingPong = true
+                            val nonce = now.toString().toByteArray(Charsets.US_ASCII)
+                            writeFrame(opcode = 0x9, payload = nonce)
+                        }
                     } catch (_: InterruptedException) {
                         break
                     } catch (_: Exception) {
@@ -330,6 +379,7 @@ class McpWebSocketTransport(
     private fun closeSocketQuietly() {
         pingThread?.interrupt()
         pingThread = null
+        awaitingPong = false
         runCatching { socket?.close() }
         socket = null
         output = null
@@ -338,7 +388,8 @@ class McpWebSocketTransport(
     companion object {
         private const val CONNECT_TIMEOUT_MS = 10_000
         private const val READ_TIMEOUT_MS = 12_000
-        private const val PING_INTERVAL_MS = 25_000L
+        private const val PING_CHECK_INTERVAL_MS = 5_000L
+        private const val SOCKET_IDLE_TIMEOUT_MS = 65_000
         private const val MAX_FRAME_BYTES = 4 * 1024 * 1024
     }
 }
