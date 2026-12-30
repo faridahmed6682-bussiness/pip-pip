@@ -79,6 +79,7 @@ fun MuseWebPanelHost(
     onOpenMcpBridge: () -> Unit,
     onOpenDispatchDialog: () -> Unit,
     onEnterSystemPip: (() -> Unit)? = null,
+    renderRecoveryKey: Int = 0,
     modifier: Modifier = Modifier
 ) {
     var showUrlDialog by remember { mutableStateOf(false) }
@@ -343,18 +344,23 @@ fun MuseWebPanelHost(
             }
         } else {
             val viewHolder = remember { arrayOfNulls<GeckoView>(1) }
+            val lastRecoveryKey = remember(session) { intArrayOf(renderRecoveryKey) }
             DisposableEffect(session) {
                 onDispose {
                     runCatching { viewHolder[0]?.releaseSession() }
+                    viewHolder[0] = null
                 }
             }
             AndroidView(
                 factory = { ctx ->
                     GeckoView(ctx).also { gv ->
                         viewHolder[0] = gv
+                        // TextureView avoids black SurfaceView frames during PiP resize & sheet layering.
+                        runCatching { gv.setViewBackend(GeckoView.BACKEND_TEXTURE_VIEW) }
                         if (gv.session !== session) {
                             runCatching {
                                 gv.releaseSession()
+                                session.setActive(true)
                                 gv.setSession(session)
                             }
                         }
@@ -362,12 +368,21 @@ fun MuseWebPanelHost(
                 },
                 update = { gv ->
                     viewHolder[0] = gv
-                    if (gv.session !== session) {
+                    val needsRecover = lastRecoveryKey[0] != renderRecoveryKey
+                    if (gv.session !== session || needsRecover) {
+                        lastRecoveryKey[0] = renderRecoveryKey
                         runCatching {
                             gv.releaseSession()
+                            session.setActive(true)
                             gv.setSession(session)
+                            gv.requestLayout()
+                            gv.invalidate()
                         }
                     }
+                },
+                onRelease = { gv ->
+                    runCatching { gv.releaseSession() }
+                    if (viewHolder[0] === gv) viewHolder[0] = null
                 },
                 modifier = Modifier
                     .fillMaxSize()

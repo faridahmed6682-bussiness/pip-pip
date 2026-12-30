@@ -50,6 +50,7 @@ object SystemPipSupport {
     const val CMD_TOGGLE_PAUSE = 1
     const val CMD_STOP = 2
     const val CMD_APPROVE = 3
+    const val CMD_RELOAD = 4
 
     fun isPipSupported(context: Context): Boolean {
         return context.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
@@ -59,10 +60,13 @@ object SystemPipSupport {
         context: Context,
         mcpState: McpBridgeUiState,
         activeTab: BrowserTab,
-        autoEnter: Boolean
+        autoEnter: Boolean,
+        isMuseLive: Boolean = false,
+        maxActions: Int = 3
     ): PictureInPictureParams {
         val actions = mutableListOf<RemoteAction>()
         val pendingApproval = mcpState.pendingApproval
+        val limit = maxActions.coerceAtLeast(1)
 
         if (pendingApproval != null) {
             actions += createAction(
@@ -73,14 +77,26 @@ object SystemPipSupport {
                 title = "Approve",
                 contentDescription = "Approve pending MCP action"
             )
-            actions += createAction(
-                context = context,
-                requestCode = 102,
-                command = CMD_STOP,
-                iconRes = R.drawable.ic_pip_stop,
-                title = "Stop",
-                contentDescription = "Stop MCP bridge"
-            )
+            if (limit >= 3) {
+                actions += createAction(
+                    context = context,
+                    requestCode = 105,
+                    command = CMD_RELOAD,
+                    iconRes = R.drawable.ic_pip_reload,
+                    title = "Reload",
+                    contentDescription = "Reload page in PiP"
+                )
+            }
+            if (actions.size < limit) {
+                actions += createAction(
+                    context = context,
+                    requestCode = 102,
+                    command = CMD_STOP,
+                    iconRes = R.drawable.ic_pip_stop,
+                    title = "Stop",
+                    contentDescription = "Stop MCP bridge"
+                )
+            }
         } else if (mcpState.status == McpConnectionStatus.ONLINE || mcpState.status == McpConnectionStatus.PAUSED) {
             val isPaused = mcpState.status == McpConnectionStatus.PAUSED
             actions += createAction(
@@ -91,19 +107,40 @@ object SystemPipSupport {
                 title = if (isPaused) "Resume" else "Pause",
                 contentDescription = if (isPaused) "Resume MCP bridge" else "Pause MCP bridge"
             )
+            if (actions.size < limit) {
+                actions += createAction(
+                    context = context,
+                    requestCode = 105,
+                    command = CMD_RELOAD,
+                    iconRes = R.drawable.ic_pip_reload,
+                    title = "Reload",
+                    contentDescription = "Reload page in PiP"
+                )
+            }
+            if (actions.size < limit) {
+                actions += createAction(
+                    context = context,
+                    requestCode = 104,
+                    command = CMD_STOP,
+                    iconRes = R.drawable.ic_pip_stop,
+                    title = "Stop",
+                    contentDescription = "Disconnect MCP bridge"
+                )
+            }
+        } else {
             actions += createAction(
                 context = context,
-                requestCode = 104,
-                command = CMD_STOP,
-                iconRes = R.drawable.ic_pip_stop,
-                title = "Stop",
-                contentDescription = "Disconnect MCP bridge"
+                requestCode = 105,
+                command = CMD_RELOAD,
+                iconRes = R.drawable.ic_pip_reload,
+                title = "Reload",
+                contentDescription = "Reload page in PiP"
             )
         }
 
         val builder = PictureInPictureParams.Builder()
             .setAspectRatio(Rational(16, 9))
-            .setActions(actions)
+            .setActions(actions.take(limit))
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             // Text-heavy web content resizes more cleanly without seamless resize distortion.
@@ -115,6 +152,8 @@ object SystemPipSupport {
             builder.setTitle("Pip Pip")
             val subtitle = when {
                 pendingApproval != null -> "Approval: ${pendingApproval.toolName}"
+                isMuseLive && mcpState.status == McpConnectionStatus.ONLINE -> "Muse · MCP Live"
+                isMuseLive -> "Muse Live"
                 mcpState.status == McpConnectionStatus.ONLINE -> "MCP Live"
                 mcpState.status == McpConnectionStatus.PAUSED -> "MCP Paused"
                 !InternalUrls.isInternal(activeTab.url) -> McpBridgeLogic.extractHostLabel(activeTab.url)
@@ -130,7 +169,9 @@ object SystemPipSupport {
         activity: Activity,
         mcpState: McpBridgeUiState,
         activeTab: BrowserTab,
-        autoEnter: Boolean
+        autoEnter: Boolean,
+        isMuseLive: Boolean = false,
+        maxActions: Int = activity.maxNumPictureInPictureActions
     ): Boolean {
         if (!isPipSupported(activity)) return false
         return runCatching {
@@ -138,7 +179,9 @@ object SystemPipSupport {
                 context = activity,
                 mcpState = mcpState,
                 activeTab = activeTab,
-                autoEnter = autoEnter
+                autoEnter = autoEnter,
+                isMuseLive = isMuseLive,
+                maxActions = maxActions
             )
             activity.enterPictureInPictureMode(params)
         }.getOrDefault(false)

@@ -571,6 +571,33 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    /**
+     * Unconditionally reactivates and reloads the active web tab (used by PiP reload recovery
+     * so a stuck-loading or black compositor surface always recovers instead of calling stop()).
+     */
+    fun forceReloadActiveTab() {
+        val tab = _uiState.value.activeTab
+        if (InternalUrls.isInternal(tab.url)) return
+        val session = sessions[tab.id] ?: return
+        runCatching { session.setActive(true) }
+        _uiState.update { s ->
+            s.copy(
+                tabs = s.tabs.map {
+                    if (it.id == tab.id) {
+                        it.copy(
+                            isLoading = true,
+                            progress = 10,
+                            blockedCount = 0,
+                            connectedDomains = emptySet()
+                        )
+                    } else it
+                }
+            )
+        }
+        runCatching { session.stop() }
+        runCatching { session.reload() }
+    }
+
     fun updateTabState(
         tabId: String,
         url: String? = null,
@@ -3646,7 +3673,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         if (method.isEmpty()) return
 
         // Standard MCP lifecycle & discovery methods
-        if (method == "notifications/initialized") return
+        if (method == "notifications/initialized" || method == "bridge/pong" || method == "bridge/ping") return
         if (method == "prompt/status") {
             val params = json.optJSONObject("params") ?: JSONObject()
             val promptId = params.optString("id").trim()

@@ -56,8 +56,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.viewinterop.AndroidView
+import org.mozilla.geckoview.GeckoView
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.core.content.ContextCompat
@@ -181,17 +185,32 @@ private fun MunsiBrowserApp(
     var isInPipMode by remember {
         mutableStateOf(activity?.isInPictureInPictureMode == true)
     }
+    var pipRecoveryTick by remember { mutableIntStateOf(0) }
+    val museWebSession by viewModel.museWebSession.collectAsStateWithLifecycle()
+    val isViewingMuseInPip = state.showAgentPanel && lastAgentInMuseLive && museWebSession != null
+    val latestIsViewingMuseInPip = rememberUpdatedState(isViewingMuseInPip)
+    val latestMuseWebSession = rememberUpdatedState(museWebSession)
+    val latestActiveTabId = rememberUpdatedState(activeTab.id)
     val pipSupported = remember(context) { SystemPipSupport.isPipSupported(context) }
+    val maxPipActions = remember(activity) { activity?.maxNumPictureInPictureActions ?: 3 }
     val systemDark = isSystemInDarkTheme()
     val isDarkTheme = activeTab.isIncognito ||
         state.settings.themeMode == ThemeMode.DARK ||
         (state.settings.themeMode == ThemeMode.SYSTEM && systemDark)
 
-    // Listen to Android System PiP mode transitions
+    // Listen to Android System PiP mode transitions and trigger surface recovery on exit.
     DisposableEffect(activity) {
         if (activity != null) {
+            var wasInPip = activity.isInPictureInPictureMode
             val listener = Consumer<PictureInPictureModeChangedInfo> { info ->
-                isInPipMode = info.isInPictureInPictureMode
+                val nowInPip = info.isInPictureInPictureMode
+                isInPipMode = nowInPip
+                if (wasInPip && !nowInPip) {
+                    pipRecoveryTick++
+                    runCatching { latestMuseWebSession.value?.setActive(true) }
+                    runCatching { viewModel.getSession(latestActiveTabId.value)?.setActive(true) }
+                }
+                wasInPip = nowInPip
             }
             activity.addOnPictureInPictureModeChangedListener(listener)
             onDispose {
@@ -210,6 +229,8 @@ private fun MunsiBrowserApp(
         state.mcpBridge.status,
         state.mcpBridge.pendingApproval,
         activeTab.url,
+        isViewingMuseInPip,
+        maxPipActions,
         shouldAutoEnterPip
     ) {
         if (activity != null && pipSupported) {
@@ -219,14 +240,16 @@ private fun MunsiBrowserApp(
                         context = activity,
                         mcpState = state.mcpBridge,
                         activeTab = activeTab,
-                        autoEnter = shouldAutoEnterPip
+                        autoEnter = shouldAutoEnterPip,
+                        isMuseLive = isViewingMuseInPip,
+                        maxActions = maxPipActions
                     )
                 )
             }
         }
     }
 
-    // Securely handle Pause / Resume / Stop / Approve buttons inside Android PiP window
+    // Securely handle Pause / Resume / Reload / Stop / Approve buttons inside Android PiP window
     DisposableEffect(context) {
         val pipReceiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
@@ -235,6 +258,19 @@ private fun MunsiBrowserApp(
                     SystemPipSupport.CMD_TOGGLE_PAUSE -> viewModel.toggleMcpPause()
                     SystemPipSupport.CMD_STOP -> viewModel.disconnectMcpBridge("Stopped from PiP")
                     SystemPipSupport.CMD_APPROVE -> viewModel.approvePendingMcpAction()
+                    SystemPipSupport.CMD_RELOAD -> {
+                        pipRecoveryTick++
+                        val museSession = latestMuseWebSession.value
+                        if (latestIsViewingMuseInPip.value && museSession != null) {
+                            runCatching {
+                                museSession.setActive(true)
+                                museSession.stop()
+                                museSession.reload()
+                            }
+                        } else {
+                            viewModel.forceReloadActiveTab()
+                        }
+                    }
                 }
             }
         }
@@ -249,14 +285,24 @@ private fun MunsiBrowserApp(
         }
     }
 
-    val enterSystemPip: (() -> Unit)? = remember(activity, pipSupported, state.mcpBridge, activeTab, shouldAutoEnterPip) {
+    val enterSystemPip: (() -> Unit)? = remember(
+        activity,
+        pipSupported,
+        state.mcpBridge,
+        activeTab,
+        isViewingMuseInPip,
+        maxPipActions,
+        shouldAutoEnterPip
+    ) {
         if (activity != null && pipSupported) {
             {
                 val entered = SystemPipSupport.tryEnterPip(
                     activity = activity,
                     mcpState = state.mcpBridge,
                     activeTab = activeTab,
-                    autoEnter = shouldAutoEnterPip
+                    autoEnter = shouldAutoEnterPip,
+                    isMuseLive = isViewingMuseInPip,
+                    maxActions = maxPipActions
                 )
                 if (!entered) {
                     viewModel.showMessage("Picture-in-Picture is not available right now.")
@@ -392,47 +438,90 @@ private fun MunsiBrowserApp(
     }
 
     if (isInPipMode) {
+        val activeMuseSession = museWebSession
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(MaterialTheme.colorScheme.background)
         ) {
-            if (!InternalUrls.isInternal(activeTab.url)) {
-                androidx.compose.runtime.key(activeTab.id) {
-                    GeckoBrowserHost(
-                        tab = activeTab,
-                        settings = state.settings,
-                        existingSession = viewModel.getSession(activeTab.id),
-                        savedSessionState = viewModel.getSavedSessionState(activeTab.id),
-                        onSessionStateChanged = viewModel::saveSessionState,
-                        onRegisterSession = viewModel::registerSession,
-                        onReplaceSession = viewModel::replaceSession,
-                        onOpenPopupSession = viewModel::openPopupSession,
-                        onCloseSessionTab = viewModel::closeTab,
-                        onTabUpdated = viewModel::updateTabState,
-                        onPageVisited = viewModel::recordPageVisit,
-                        onNetworkRequest = viewModel::recordNetworkRequest,
-                        onFullScreenChanged = { fs -> isFullScreenVideo = fs },
-                        onNotice = viewModel::showMessage,
-                        isOffline = state.isOffline,
-                        isDarkMode = isDarkTheme,
-                        offlineQueue = state.offlineQueue,
-                        onSaveForLater = viewModel::queueOfflineInput,
-                        onOpenQueued = viewModel::openOfflineQueueItem,
-                        onRemoveQueued = viewModel::removeOfflineQueueItem,
-                        onDownloadStarted = viewModel::recordDownloadStarted
-                    )
+            when {
+                isViewingMuseInPip && activeMuseSession != null -> {
+                    LaunchedEffect(activeMuseSession, pipRecoveryTick) {
+                        runCatching { activeMuseSession.setActive(true) }
+                    }
+                    androidx.compose.runtime.key("muse_pip_surface") {
+                        val lastMusePipRecover = remember(activeMuseSession) { intArrayOf(pipRecoveryTick) }
+                        AndroidView(
+                            modifier = Modifier.fillMaxSize(),
+                            factory = { ctx ->
+                                GeckoView(ctx).apply {
+                                    // TextureView prevents black SurfaceView frames inside System PiP windows.
+                                    runCatching { setViewBackend(GeckoView.BACKEND_TEXTURE_VIEW) }
+                                    runCatching {
+                                        activeMuseSession.setActive(true)
+                                        setSession(activeMuseSession)
+                                    }
+                                }
+                            },
+                            update = { gv ->
+                                val needsRecover = lastMusePipRecover[0] != pipRecoveryTick
+                                if (gv.session !== activeMuseSession || needsRecover) {
+                                    lastMusePipRecover[0] = pipRecoveryTick
+                                    runCatching {
+                                        gv.releaseSession()
+                                        activeMuseSession.setActive(true)
+                                        gv.setSession(activeMuseSession)
+                                        gv.requestLayout()
+                                        gv.invalidate()
+                                    }
+                                }
+                            },
+                            onRelease = { gv ->
+                                runCatching { gv.releaseSession() }
+                            }
+                        )
+                    }
                 }
-            } else {
-                Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = activeTab.title.ifBlank { "Pip Pip" },
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
+                !InternalUrls.isInternal(activeTab.url) -> {
+                    androidx.compose.runtime.key(activeTab.id) {
+                        GeckoBrowserHost(
+                            tab = activeTab,
+                            settings = state.settings,
+                            existingSession = viewModel.getSession(activeTab.id),
+                            savedSessionState = viewModel.getSavedSessionState(activeTab.id),
+                            onSessionStateChanged = viewModel::saveSessionState,
+                            onRegisterSession = viewModel::registerSession,
+                            onReplaceSession = viewModel::replaceSession,
+                            onOpenPopupSession = viewModel::openPopupSession,
+                            onCloseSessionTab = viewModel::closeTab,
+                            onTabUpdated = viewModel::updateTabState,
+                            onPageVisited = viewModel::recordPageVisit,
+                            onNetworkRequest = viewModel::recordNetworkRequest,
+                            onFullScreenChanged = { fs -> isFullScreenVideo = fs },
+                            onNotice = viewModel::showMessage,
+                            isOffline = state.isOffline,
+                            isDarkMode = isDarkTheme,
+                            offlineQueue = state.offlineQueue,
+                            onSaveForLater = viewModel::queueOfflineInput,
+                            onOpenQueued = viewModel::openOfflineQueueItem,
+                            onRemoveQueued = viewModel::removeOfflineQueueItem,
+                            onDownloadStarted = viewModel::recordDownloadStarted,
+                            useTextureView = true,
+                            renderRecoveryKey = pipRecoveryTick
+                        )
+                    }
+                }
+                else -> {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = activeTab.title.ifBlank { "Pip Pip" },
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
                 }
             }
             SystemPipStatusOverlay(
@@ -762,7 +851,8 @@ private fun MunsiBrowserApp(
                                     onSaveForLater = viewModel::queueOfflineInput,
                                     onOpenQueued = viewModel::openOfflineQueueItem,
                                     onRemoveQueued = viewModel::removeOfflineQueueItem,
-                                    onDownloadStarted = viewModel::recordDownloadStarted
+                                    onDownloadStarted = viewModel::recordDownloadStarted,
+                                    renderRecoveryKey = pipRecoveryTick
                                 )
                             }
                         }
@@ -775,7 +865,6 @@ private fun MunsiBrowserApp(
             }
 
             if (state.showAgentPanel && !state.showTabSwitcher) {
-                val museWebSession by viewModel.museWebSession.collectAsStateWithLifecycle()
                 AgentPanelOverlay(
                     messages = state.agentMessages,
                     isRunning = state.agentRunning,
@@ -837,6 +926,7 @@ private fun MunsiBrowserApp(
                     onMuseModeChanged = { inMuse -> lastAgentInMuseLive = inMuse },
                     onFullscreenChanged = { fs -> isAgentFullscreen = fs },
                     onEnterSystemPip = enterSystemPip,
+                    renderRecoveryKey = pipRecoveryTick,
                     onClose = {
                         isAgentFullscreen = false
                         viewModel.setShowAgentPanel(false)

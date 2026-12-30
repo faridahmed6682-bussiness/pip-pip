@@ -120,6 +120,7 @@ class _AsyncSendAdapter:
         self._send_text_fn = send_text_fn
         self._close_fn = close_fn
         self.label = label
+        self.connected_at = time.time()
 
     async def send(self, text: str) -> None:
         await self._send_text_fn(text)
@@ -174,17 +175,25 @@ class AndroidBridgeHub:
         return None
 
     async def register_connection(self, adapter: _AsyncSendAdapter) -> None:
+        prev_age_s: float | None = None
         async with self._lock:
             old_conn = self._conn
+            now = time.time()
+            adapter.connected_at = now
             self._conn = adapter
-            self._last_seen_at = time.time()
+            self._last_seen_at = now
             if old_conn is not None and old_conn is not adapter:
+                prev_age_s = max(0.0, now - old_conn.connected_at)
                 self._fail_pending_for(
                     old_conn,
                     "Pip Pip Android reconnected; please retry this tool call.",
                 )
         if old_conn is not None and old_conn is not adapter:
-            logger.info("Replacing previous Pip Pip Android connection")
+            logger.info(
+                "Replacing previous Pip Pip Android connection (%s, age=%.1fs)",
+                old_conn.label,
+                prev_age_s if prev_age_s is not None else 0.0,
+            )
             try:
                 await old_conn.close(1000, "Replaced by new paired connection")
             except Exception:
@@ -203,7 +212,6 @@ class AndroidBridgeHub:
         if len(raw.encode("utf-8")) > MAX_PAYLOAD_BYTES:
             logger.warning("Dropping oversized frame from Android client")
             return
-        self._last_seen_at = time.time()
         try:
             msg = json.loads(raw)
         except json.JSONDecodeError:
@@ -213,7 +221,10 @@ class AndroidBridgeHub:
         if not isinstance(msg, dict):
             return
 
-        if msg.get("method") == "bridge/hello":
+        self._last_seen_at = time.time()
+        method = msg.get("method")
+
+        if method == "bridge/hello":
             params = msg.get("params") or {}
             if isinstance(params, dict):
                 self._client_info = {
@@ -229,7 +240,16 @@ class AndroidBridgeHub:
                 )
             return
 
-        if msg.get("method") == "bridge/pong":
+        if method == "bridge/ping":
+            params = msg.get("params")
+            pong_params: dict[str, Any] = {}
+            ts_val = params.get("ts") if isinstance(params, dict) else None
+            if isinstance(ts_val, (int, float)) and not isinstance(ts_val, bool):
+                pong_params["ts"] = ts_val
+            await self.notify_android("bridge/pong", pong_params)
+            return
+
+        if method == "bridge/pong":
             return
 
         req_id = msg.get("id")

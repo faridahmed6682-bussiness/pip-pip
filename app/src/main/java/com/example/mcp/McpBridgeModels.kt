@@ -93,9 +93,23 @@ object McpBridgeLogic {
     const val MAX_LOG_ENTRIES = 50
     const val DEFAULT_MUSE_WEB_URL = "https://muse.ai"
     const val PING_INTERVAL_MS = 15_000L
-    const val PONG_TIMEOUT_MS = 25_000L
+    const val PONG_TIMEOUT_MS = 45_000L
     private const val WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    private val BRIDGE_PONG_REGEX = Regex(""""method"\s*:\s*"bridge/pong"""")
+    private val BRIDGE_PING_REGEX = Regex(""""method"\s*:\s*"bridge/ping"""")
     private val secureRandom = SecureRandom()
+
+    fun buildBridgePingMessage(timestampMs: Long = System.currentTimeMillis()): String {
+        return """{"jsonrpc":"2.0","method":"bridge/ping","params":{"ts":$timestampMs}}"""
+    }
+
+    fun isBridgePongMessage(raw: String): Boolean {
+        return raw.contains("bridge/pong") && BRIDGE_PONG_REGEX.containsMatchIn(raw)
+    }
+
+    fun isBridgePingMessage(raw: String): Boolean {
+        return raw.contains("bridge/ping") && BRIDGE_PING_REGEX.containsMatchIn(raw)
+    }
 
     fun isPongTimedOut(
         awaitingPong: Boolean,

@@ -11,8 +11,8 @@ android {
         applicationId = "com.farid.pippip"
         minSdk = 26
         targetSdk = 36
-        versionCode = (System.getenv("PIP_PIP_VERSION_CODE")?.toIntOrNull()) ?: 1
-        versionName = System.getenv("PIP_PIP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.0.0"
+        versionCode = (System.getenv("PIP_PIP_VERSION_CODE")?.toIntOrNull()) ?: 2
+        versionName = System.getenv("PIP_PIP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.0.1"
 
         ndk {
             abiFilters += "arm64-v8a"

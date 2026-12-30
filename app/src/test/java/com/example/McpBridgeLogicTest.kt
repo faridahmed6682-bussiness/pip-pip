@@ -214,10 +214,28 @@ class McpBridgeLogicTest {
     @Test
     fun isPongTimedOut_tracksInboundAndTimeoutAccurately() {
         val sentAt = 10_000L
-        assertFalse(McpBridgeLogic.isPongTimedOut(awaitingPong = false, lastPingSentAtMs = sentAt, lastInboundAtMs = 0L, nowMs = 60_000L))
-        assertFalse(McpBridgeLogic.isPongTimedOut(awaitingPong = true, lastPingSentAtMs = sentAt, lastInboundAtMs = 0L, nowMs = sentAt + 20_000L))
-        assertFalse(McpBridgeLogic.isPongTimedOut(awaitingPong = true, lastPingSentAtMs = sentAt, lastInboundAtMs = sentAt + 500L, nowMs = sentAt + 40_000L))
-        assertTrue(McpBridgeLogic.isPongTimedOut(awaitingPong = true, lastPingSentAtMs = sentAt, lastInboundAtMs = sentAt - 1L, nowMs = sentAt + 26_000L))
+        assertTrue(McpBridgeLogic.PONG_TIMEOUT_MS >= 45_000L)
+        assertFalse(McpBridgeLogic.isPongTimedOut(awaitingPong = false, lastPingSentAtMs = sentAt, lastInboundAtMs = 0L, nowMs = 90_000L))
+        // One or two missed 15s heartbeats should not drop a healthy connection
+        assertFalse(McpBridgeLogic.isPongTimedOut(awaitingPong = true, lastPingSentAtMs = sentAt, lastInboundAtMs = sentAt - 1L, nowMs = sentAt + 26_000L))
+        assertFalse(McpBridgeLogic.isPongTimedOut(awaitingPong = true, lastPingSentAtMs = sentAt, lastInboundAtMs = sentAt - 1L, nowMs = sentAt + 44_000L))
+        // Any inbound frame arriving at or after the ping resets the watchdog
+        assertFalse(McpBridgeLogic.isPongTimedOut(awaitingPong = true, lastPingSentAtMs = sentAt, lastInboundAtMs = sentAt + 500L, nowMs = sentAt + 90_000L))
+        // Exceeding PONG_TIMEOUT_MS without any inbound frame triggers timeout
+        assertTrue(McpBridgeLogic.isPongTimedOut(awaitingPong = true, lastPingSentAtMs = sentAt, lastInboundAtMs = sentAt - 1L, nowMs = sentAt + McpBridgeLogic.PONG_TIMEOUT_MS + 1_000L))
+    }
+
+    @Test
+    fun appLevelHeartbeat_formatsAndDetectsBridgePingPong() {
+        val ping = McpBridgeLogic.buildBridgePingMessage(123456789L)
+        assertTrue(ping.contains("123456789"))
+        assertTrue(McpBridgeLogic.isBridgePingMessage(ping))
+        assertFalse(McpBridgeLogic.isBridgePongMessage(ping))
+
+        assertTrue(McpBridgeLogic.isBridgePongMessage("""{"jsonrpc":"2.0","method":"bridge/pong","params":{"ts":123456789}}"""))
+        assertTrue(McpBridgeLogic.isBridgePongMessage("""{"method": "bridge/pong"}"""))
+        assertFalse(McpBridgeLogic.isBridgePongMessage("""{"jsonrpc":"2.0","method":"bridge/hello","params":{}}"""))
+        assertFalse(McpBridgeLogic.isBridgePingMessage("""{"jsonrpc":"2.0","id":1,"method":"tools/call"}"""))
     }
 
     @Test

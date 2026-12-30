@@ -137,6 +137,8 @@ fun GeckoBrowserHost(
     onOpenQueued: (String) -> Unit = {},
     onRemoveQueued: (String) -> Unit = {},
     onDownloadStarted: (downloadManagerId: Long, fileName: String, url: String, mimeType: String) -> Unit = { _, _, _, _ -> },
+    useTextureView: Boolean = false,
+    renderRecoveryKey: Int = 0,
     modifier: Modifier = Modifier
 ) {
     val latestSettings = rememberUpdatedState(settings)
@@ -696,11 +698,15 @@ fun GeckoBrowserHost(
     }
 
     Box(modifier = modifier.fillMaxSize()) {
+        val lastRecoveryKey = remember(tab.id) { intArrayOf(renderRecoveryKey) }
+        val targetBackend = if (useTextureView) GeckoView.BACKEND_TEXTURE_VIEW else GeckoView.BACKEND_SURFACE_VIEW
+        val lastBackend = remember(tab.id) { intArrayOf(targetBackend) }
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { context ->
                 attachedContext = context
                 GeckoView(context).apply {
+                    runCatching { setViewBackend(targetBackend) }
                     val session = existingSession ?: GeckoEngine.createSession(
                         context = context,
                         settings = latestSettings.value,
@@ -714,15 +720,28 @@ fun GeckoBrowserHost(
                         session = session,
                         isNew = existingSession == null
                     )
+                    runCatching { session.setActive(true) }
                     setSession(session)
                     GeckoEngine.registerView(session, this)
                 }
             },
             update = { geckoView ->
+                if (lastBackend[0] != targetBackend) {
+                    lastBackend[0] = targetBackend
+                    runCatching { geckoView.setViewBackend(targetBackend) }
+                }
                 val targetSession = existingSession
-                if (targetSession != null && geckoView.session !== targetSession) {
+                val needsRecover = lastRecoveryKey[0] != renderRecoveryKey
+                if (targetSession != null && (geckoView.session !== targetSession || needsRecover)) {
+                    lastRecoveryKey[0] = renderRecoveryKey
                     attachDelegates(geckoView.context, targetSession, isNew = false)
-                    geckoView.setSession(targetSession)
+                    runCatching {
+                        geckoView.releaseSession()
+                        targetSession.setActive(true)
+                        geckoView.setSession(targetSession)
+                        geckoView.requestLayout()
+                        geckoView.invalidate()
+                    }
                     GeckoEngine.registerView(targetSession, geckoView)
                 } else if (targetSession != null) {
                     GeckoEngine.registerView(targetSession, geckoView)

@@ -228,6 +228,7 @@ fun AgentPanelOverlay(
     onMuseModeChanged: (Boolean) -> Unit = {},
     onFullscreenChanged: (Boolean) -> Unit = {},
     onEnterSystemPip: (() -> Unit)? = null,
+    renderRecoveryKey: Int = 0,
     onClose: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -801,6 +802,7 @@ fun AgentPanelOverlay(
                                 onOpenMcpBridge = onOpenMcpBridge,
                                 onOpenDispatchDialog = { showMuseDialog = true },
                                 onEnterSystemPip = onEnterSystemPip,
+                                renderRecoveryKey = renderRecoveryKey,
                                 modifier = Modifier
                                     .weight(1f)
                                     .fillMaxWidth()
