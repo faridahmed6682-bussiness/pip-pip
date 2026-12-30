@@ -83,14 +83,14 @@ fun MuseWebPanelHost(
     var canGoBack by remember(session) { mutableStateOf(false) }
     var isLoading by remember(session) { mutableStateOf(false) }
     var progress by remember(session) { mutableIntStateOf(0) }
-    var currentHost by remember(museWebUrl) {
+    var currentHost by remember(session, museWebUrl) {
         mutableStateOf(McpBridgeLogic.extractHostLabel(museWebUrl))
     }
 
     // Lazily attach navigation & progress delegates when session is created.
     DisposableEffect(session) {
         if (session != null) {
-            session.setActive(true)
+            runCatching { session.setActive(true) }
             session.navigationDelegate = object : GeckoSession.NavigationDelegate {
                 override fun onLocationChange(
                     s: GeckoSession,
@@ -151,7 +151,7 @@ fun MuseWebPanelHost(
         }
         onDispose {
             // Keep session alive for instant resume; sleep button / ViewModel.onCleared() destroys it.
-            session?.setActive(false)
+            runCatching { session?.setActive(false) }
         }
     }
 
@@ -330,7 +330,7 @@ fun MuseWebPanelHost(
             val viewHolder = remember { arrayOfNulls<GeckoView>(1) }
             DisposableEffect(session) {
                 onDispose {
-                    viewHolder[0]?.releaseSession()
+                    runCatching { viewHolder[0]?.releaseSession() }
                 }
             }
             AndroidView(
@@ -338,16 +338,20 @@ fun MuseWebPanelHost(
                     GeckoView(ctx).also { gv ->
                         viewHolder[0] = gv
                         if (gv.session !== session) {
-                            gv.releaseSession()
-                            gv.setSession(session)
+                            runCatching {
+                                gv.releaseSession()
+                                gv.setSession(session)
+                            }
                         }
                     }
                 },
                 update = { gv ->
                     viewHolder[0] = gv
                     if (gv.session !== session) {
-                        gv.releaseSession()
-                        gv.setSession(session)
+                        runCatching {
+                            gv.releaseSession()
+                            gv.setSession(session)
+                        }
                     }
                 },
                 modifier = Modifier

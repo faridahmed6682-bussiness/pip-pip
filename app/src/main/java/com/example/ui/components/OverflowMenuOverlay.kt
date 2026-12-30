@@ -40,8 +40,8 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -327,7 +327,7 @@ fun OverflowMenuOverlay(
                                 onClick = { onDismiss(); onOpenDownloads() }
                             )
                             MenuActionRow(
-                                icon = Icons.Default.MenuBook,
+                                icon = Icons.AutoMirrored.Filled.MenuBook,
                                 iconTint = Color(0xFFFFB5C9),
                                 iconBg = Color(0xFFFFB5C9).copy(alpha = 0.14f),
                                 title = "Reader Mode",

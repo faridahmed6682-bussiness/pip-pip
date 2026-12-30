@@ -18,6 +18,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.mozilla.geckoview.ContentBlocking
+import org.mozilla.geckoview.ExperimentalGeckoViewApi
 import org.mozilla.geckoview.GeckoPreferenceController
 import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoRuntime
@@ -171,34 +172,36 @@ object GeckoEngine {
     fun applyWebRtcPolicy(policy: WebRtcPolicy) {
         if (runtime == null) return
         val prefs = BrowserCompatPolicy.webRtcPrefsForPolicy(policy)
-        val applyBlock = {
-            runCatching {
-                val updates = listOf(
-                    GeckoPreferenceController.SetGeckoPreference.setBoolPref(
-                        "media.peerconnection.ice.proxy_only_if_behind_proxy",
-                        prefs.proxyOnlyIfBehindProxy,
-                        GeckoPreferenceController.PREF_BRANCH_USER
-                    ),
-                    GeckoPreferenceController.SetGeckoPreference.setBoolPref(
-                        "media.peerconnection.ice.no_host",
-                        prefs.noHost,
-                        GeckoPreferenceController.PREF_BRANCH_USER
-                    ),
-                    GeckoPreferenceController.SetGeckoPreference.setBoolPref(
-                        "media.peerconnection.ice.default_address_only",
-                        prefs.defaultAddressOnly,
-                        GeckoPreferenceController.PREF_BRANCH_USER
-                    )
-                )
-                GeckoPreferenceController.setGeckoPrefs(updates)
-            }.onFailure {
-                Log.w(TAG, "Could not apply WebRTC ICE prefs", it)
-            }
-        }
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            applyBlock()
+            applyWebRtcPrefsOnMain(prefs)
         } else {
-            Handler(Looper.getMainLooper()).post { applyBlock() }
+            Handler(Looper.getMainLooper()).post { applyWebRtcPrefsOnMain(prefs) }
+        }
+    }
+
+    @androidx.annotation.OptIn(ExperimentalGeckoViewApi::class)
+    private fun applyWebRtcPrefsOnMain(prefs: BrowserCompatPolicy.WebRtcGeckoPrefs) {
+        runCatching {
+            val updates = listOf(
+                GeckoPreferenceController.SetGeckoPreference.setBoolPref(
+                    "media.peerconnection.ice.proxy_only_if_behind_proxy",
+                    prefs.proxyOnlyIfBehindProxy,
+                    GeckoPreferenceController.PREF_BRANCH_USER
+                ),
+                GeckoPreferenceController.SetGeckoPreference.setBoolPref(
+                    "media.peerconnection.ice.no_host",
+                    prefs.noHost,
+                    GeckoPreferenceController.PREF_BRANCH_USER
+                ),
+                GeckoPreferenceController.SetGeckoPreference.setBoolPref(
+                    "media.peerconnection.ice.default_address_only",
+                    prefs.defaultAddressOnly,
+                    GeckoPreferenceController.PREF_BRANCH_USER
+                )
+            )
+            GeckoPreferenceController.setGeckoPrefs(updates)
+        }.onFailure {
+            Log.w(TAG, "Could not apply WebRTC ICE prefs", it)
         }
     }
 

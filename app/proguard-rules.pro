@@ -7,9 +7,10 @@
 -dontwarn org.mozilla.geckoview.**
 -dontwarn org.mozilla.gecko.**
 
-# Preserve Android Keystore & JSON model enums used by AgentKeyVault / BrowserStore
+# Preserve Android Keystore & JSON model enums used by AgentKeyVault / BrowserStore / McpBridge
 -keepclassmembers enum com.example.agent.** { *; }
 -keepclassmembers enum com.example.data.** { *; }
+-keepclassmembers enum com.example.mcp.** { *; }
 -keep class com.example.agent.AgentKeySnapshot { *; }
 
 # Keep AndroidX / Compose ViewModel constructors
