@@ -112,8 +112,17 @@ class McpWebSocketTransport(
         val rawSocket = Socket()
         rawSocket.tcpNoDelay = true
         rawSocket.keepAlive = true
+        socket = rawSocket
+        if (!running.get()) {
+            closeSocketQuietly()
+            return
+        }
         rawSocket.connect(InetSocketAddress(endpoint.host, endpoint.port), CONNECT_TIMEOUT_MS)
         rawSocket.soTimeout = READ_TIMEOUT_MS
+        if (!running.get()) {
+            closeSocketQuietly()
+            return
+        }
 
         val activeSocket: Socket = if (endpoint.isTls) {
             val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
@@ -123,6 +132,7 @@ class McpWebSocketTransport(
                 endpoint.port,
                 true
             ) as SSLSocket
+            socket = ssl
             val params = SSLParameters().apply {
                 endpointIdentificationAlgorithm = "HTTPS"
                 val cleanHost = endpoint.host.removeSurrounding("[", "]")
@@ -139,6 +149,10 @@ class McpWebSocketTransport(
         }
 
         socket = activeSocket
+        if (!running.get()) {
+            closeSocketQuietly()
+            return
+        }
         val input = BufferedInputStream(activeSocket.getInputStream())
         val out = activeSocket.getOutputStream()
         output = out

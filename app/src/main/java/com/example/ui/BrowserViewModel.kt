@@ -571,11 +571,20 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private fun clearNetworkBuffersFor(tabId: String) {
+        synchronized(networkLock) {
+            seenDomainsByTab.remove(tabId)
+            pendingDomainsByTab.remove(tabId)
+            pendingBlockedByTab.remove(tabId)
+        }
+    }
+
     fun closeTab(tabId: String) {
         val state = _uiState.value
         val closingTab = state.tabs.firstOrNull { it.id == tabId }
         sessions.remove(tabId)?.let { GeckoEngine.detachSession(it) }
         savedSessionStates.remove(tabId)
+        clearNetworkBuffersFor(tabId)
         val updatedClosed = if (closingTab != null && !closingTab.isIncognito && !InternalUrls.isInternal(closingTab.url)) {
             (listOf(closingTab.copy(isLoading = false, progress = 0)) + state.recentlyClosedTabs).take(12)
         } else {
@@ -628,6 +637,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         toClose.forEach { t ->
             sessions.remove(t.id)?.let { GeckoEngine.detachSession(it) }
             savedSessionStates.remove(t.id)
+            clearNetworkBuffersFor(t.id)
         }
         val remaining = state.tabs.filterNot { it.isIncognito == incognitoOnly }
         if (remaining.isEmpty()) {
@@ -762,11 +772,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         if (tab.isIncognito) return
         val cleanTitle = title.ifBlank { ContentBlocker.extractHost(url).ifBlank { url } }
         val newEntry = HistoryItem(title = cleanTitle, url = url)
+        var historyToSave: List<HistoryItem>? = null
         _uiState.update { state ->
             val deduped = state.history.filterNot { it.url == url && System.currentTimeMillis() - it.visitedAt < 60_000 }
-            val updated = listOf(newEntry) + deduped
-            viewModelScope.launch { store.saveHistory(updated) }
-            state.copy(history = updated.take(250))
+            val updated = (listOf(newEntry) + deduped).take(250)
+            historyToSave = updated
+            state.copy(history = updated)
+        }
+        historyToSave?.let { toSave ->
+            viewModelScope.launch(Dispatchers.IO) { store.saveHistory(toSave) }
         }
     }
 
@@ -880,47 +894,60 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             return
         }
         val exists = _uiState.value.bookmarks.any { it.url.equals(tab.url, ignoreCase = true) }
+        var bookmarksToSave: List<BookmarkItem>? = null
         _uiState.update { state ->
             val updated = if (exists) {
                 state.bookmarks.filterNot { it.url.equals(tab.url, ignoreCase = true) }
             } else {
                 listOf(BookmarkItem(title = tab.title.ifBlank { tab.url }, url = tab.url)) + state.bookmarks
             }
-            viewModelScope.launch { store.saveBookmarks(updated) }
+            bookmarksToSave = updated
             state.copy(
                 bookmarks = updated,
                 snackbarMessage = if (exists) "Removed bookmark" else "Bookmarked ${tab.title}"
             )
         }
+        bookmarksToSave?.let { toSave ->
+            viewModelScope.launch(Dispatchers.IO) { store.saveBookmarks(toSave) }
+        }
     }
 
     fun deleteBookmark(id: String) {
+        var bookmarksToSave: List<BookmarkItem>? = null
         _uiState.update { state ->
             val updated = state.bookmarks.filterNot { it.id == id }
-            viewModelScope.launch { store.saveBookmarks(updated) }
+            bookmarksToSave = updated
             state.copy(bookmarks = updated)
+        }
+        bookmarksToSave?.let { toSave ->
+            viewModelScope.launch(Dispatchers.IO) { store.saveBookmarks(toSave) }
         }
     }
 
     fun clearHistory() {
-        viewModelScope.launch { store.saveHistory(emptyList()) }
+        viewModelScope.launch(Dispatchers.IO) { store.saveHistory(emptyList()) }
         _uiState.update { it.copy(history = emptyList(), snackbarMessage = "Browsing history cleared") }
     }
 
     fun deleteHistoryItem(id: String) {
+        var historyToSave: List<HistoryItem>? = null
         _uiState.update { state ->
             val updated = state.history.filterNot { it.id == id }
-            viewModelScope.launch { store.saveHistory(updated) }
+            historyToSave = updated
             state.copy(history = updated)
+        }
+        historyToSave?.let { toSave ->
+            viewModelScope.launch(Dispatchers.IO) { store.saveHistory(toSave) }
         }
     }
 
     fun clearAllBrowsingData(context: Context) {
-        viewModelScope.launch {
+        val appCacheDir = context.applicationContext.cacheDir
+        viewModelScope.launch(Dispatchers.IO) {
             store.saveHistory(emptyList())
+            runCatching { appCacheDir.deleteRecursively() }
         }
         GeckoEngine.clearAllBrowsingData()
-        runCatching { context.cacheDir.deleteRecursively() }
         synchronized(networkLock) {
             networkFlushJob?.cancel()
             networkFlushJob = null
@@ -1277,11 +1304,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun updateSettings(transform: (BrowserSettings) -> BrowserSettings) {
+        var toSave: BrowserSettings? = null
         _uiState.update { state ->
             val updated = transform(state.settings)
-            GeckoEngine.applyRuntimeSettings(updated)
-            viewModelScope.launch { store.saveSettings(updated) }
+            toSave = updated
             state.copy(settings = updated)
+        }
+        toSave?.let { updated ->
+            GeckoEngine.applyRuntimeSettings(updated)
+            viewModelScope.launch(Dispatchers.IO) { store.saveSettings(updated) }
         }
     }
 
@@ -1296,16 +1327,20 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun toggleFlagInternal(flagId: String, enabled: Boolean) {
+        var toSave: List<BrowserFlag>? = null
         _uiState.update { state ->
             val updated = state.flags.map { if (it.id == flagId) it.copy(enabled = enabled) else it }
-            viewModelScope.launch { store.saveFlags(updated) }
+            toSave = updated
             state.copy(flags = updated)
+        }
+        toSave?.let { updated ->
+            viewModelScope.launch(Dispatchers.IO) { store.saveFlags(updated) }
         }
     }
 
     fun resetAllFlags() {
         val reset = DefaultData.defaultFlags
-        viewModelScope.launch { store.saveFlags(reset) }
+        viewModelScope.launch(Dispatchers.IO) { store.saveFlags(reset) }
         _uiState.update {
             it.copy(
                 flags = reset,
@@ -1349,10 +1384,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun updateExtensions(transform: (List<BrowserExtension>) -> List<BrowserExtension>) {
+        var toSave: List<BrowserExtension>? = null
         _uiState.update { state ->
             val updated = transform(state.extensions)
-            viewModelScope.launch { store.saveExtensions(updated) }
+            toSave = updated
             state.copy(extensions = updated)
+        }
+        toSave?.let { updated ->
+            viewModelScope.launch(Dispatchers.IO) { store.saveExtensions(updated) }
         }
     }
 
@@ -3571,7 +3610,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
         val old = mcpTransport
         mcpTransport = null
-        old?.close("Reconnecting")
+        if (old != null) {
+            viewModelScope.launch(Dispatchers.IO) { old.close("Reconnecting") }
+        }
         pendingMcpDecision?.complete(false)
         pendingMcpDecision = null
         mcpAutoPausedByBackground = false
@@ -4615,8 +4656,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         pendingMcpDecision = null
         McpKeepAliveService.actionListener = null
         McpKeepAliveService.stop(getApplication())
-        mcpTransport?.close("App closed")
+        val transportToClose = mcpTransport
         mcpTransport = null
+        if (transportToClose != null) {
+            Thread { runCatching { transportToClose.close("App closed") } }.apply {
+                name = "pippip-mcp-close"
+                isDaemon = true
+                start()
+            }
+        }
         agentJob?.cancel()
         handoverWatchJob?.cancel()
         activeBgSessions.forEach { GeckoEngine.detachSession(it) }

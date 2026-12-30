@@ -148,12 +148,9 @@ fun BrowserToolbar(
     val focusManager = LocalFocusManager.current
     val tabListState = rememberLazyListState()
 
-    LaunchedEffect(tab.url, isFocused) {
+    LaunchedEffect(tab.url) {
         if (!isFocused) {
             omniboxText = TextFieldValue(displayUrl(tab.url))
-        } else {
-            val full = displayFullUrl(tab.url)
-            omniboxText = TextFieldValue(text = full, selection = TextRange(0, full.length))
         }
     }
 

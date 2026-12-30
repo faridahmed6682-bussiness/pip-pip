@@ -1577,7 +1577,12 @@
     try {
       port = browser.runtime.connectNative(NATIVE_APP);
       port.onMessage.addListener((msg) => {
-        if (!msg || !msg.reqId) return;
+        if (!msg) return;
+        if (msg.cmd === "set_observer_active" && !msg.reqId) {
+          setToastObserverActive(Boolean(msg.active));
+          return;
+        }
+        if (!msg.reqId) return;
         Promise.resolve()
           .then(() => handleCommand(msg))
           .then((payload) => {
