@@ -7,6 +7,8 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.core.app.PictureInPictureModeChangedInfo
+import androidx.core.util.Consumer
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -68,6 +70,7 @@ import com.example.ui.components.AgentPanelOverlay
 import com.example.ui.components.BrowserToolbar
 import com.example.ui.components.FindInPageBar
 import com.example.ui.components.FloatingAgentPill
+import com.example.ui.components.FloatingBrowserPipCard
 import com.example.ui.components.GeckoBrowserHost
 import com.example.ui.components.MascotMood
 import com.example.ui.components.McpLiveOverlay
@@ -75,6 +78,8 @@ import com.example.ui.components.OverflowMenuOverlay
 import com.example.ui.components.PipPipMascot
 import com.example.ui.components.ReaderModeSheet
 import com.example.ui.components.ShieldPopupDialog
+import com.example.ui.components.SystemPipStatusOverlay
+import com.example.ui.components.SystemPipSupport
 import com.example.ui.screens.AiProvidersScreen
 import com.example.ui.screens.AutofillProfileScreen
 import com.example.ui.screens.BookmarksScreen
@@ -135,10 +140,25 @@ class MainActivity : ComponentActivity() {
         viewModel.onTrimMemory(level)
     }
 
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            val current = viewModel.uiState.value
+            if (current.mcpBridge.status == com.example.mcp.McpConnectionStatus.ONLINE) {
+                SystemPipSupport.tryEnterPip(
+                    activity = this,
+                    mcpState = current.mcpBridge,
+                    activeTab = current.activeTab,
+                    autoEnter = false
+                )
+            }
+        }
+    }
+
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent?.action == Intent.ACTION_VIEW) {
             val data = intent.dataString
-            if (!data.isNullOrBlank() && (data.startsWith("http://") || data.startsWith("https://"))) {
+            if (!data.isNullOrBlank() && (data.startsWith("http://", ignoreCase = true) || data.startsWith("https://", ignoreCase = true))) {
                 viewModel.navigate(data)
             }
         }
@@ -151,13 +171,101 @@ private fun MunsiBrowserApp(
     viewModel: BrowserViewModel
 ) {
     val context = LocalContext.current
+    val activity = context as? ComponentActivity
     val snackbarHostState = remember { SnackbarHostState() }
     val activeTab = state.activeTab
     var isFullScreenVideo by remember { mutableStateOf(false) }
+    var isAgentFullscreen by remember { mutableStateOf(false) }
+    var lastAgentInMuseLive by remember { mutableStateOf(false) }
+    var showMuseMiniPill by remember { mutableStateOf(false) }
+    var isInPipMode by remember {
+        mutableStateOf(activity?.isInPictureInPictureMode == true)
+    }
+    val pipSupported = remember(context) { SystemPipSupport.isPipSupported(context) }
     val systemDark = isSystemInDarkTheme()
     val isDarkTheme = activeTab.isIncognito ||
         state.settings.themeMode == ThemeMode.DARK ||
         (state.settings.themeMode == ThemeMode.SYSTEM && systemDark)
+
+    // Listen to Android System PiP mode transitions
+    DisposableEffect(activity) {
+        if (activity != null) {
+            val listener = Consumer<PictureInPictureModeChangedInfo> { info ->
+                isInPipMode = info.isInPictureInPictureMode
+            }
+            activity.addOnPictureInPictureModeChangedListener(listener)
+            onDispose {
+                activity.removeOnPictureInPictureModeChangedListener(listener)
+            }
+        } else {
+            onDispose {}
+        }
+    }
+
+    // Keep Android PiP RemoteActions, subtitle, and API 31+ auto-enter state in sync
+    val shouldAutoEnterPip = state.mcpBridge.status == com.example.mcp.McpConnectionStatus.ONLINE || isFullScreenVideo
+    LaunchedEffect(
+        activity,
+        pipSupported,
+        state.mcpBridge.status,
+        state.mcpBridge.pendingApproval,
+        activeTab.url,
+        shouldAutoEnterPip
+    ) {
+        if (activity != null && pipSupported) {
+            runCatching {
+                activity.setPictureInPictureParams(
+                    SystemPipSupport.buildParams(
+                        context = activity,
+                        mcpState = state.mcpBridge,
+                        activeTab = activeTab,
+                        autoEnter = shouldAutoEnterPip
+                    )
+                )
+            }
+        }
+    }
+
+    // Securely handle Pause / Resume / Stop / Approve buttons inside Android PiP window
+    DisposableEffect(context) {
+        val pipReceiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                if (intent?.action != SystemPipSupport.ACTION_PIP_CONTROL) return
+                when (intent.getIntExtra(SystemPipSupport.EXTRA_PIP_COMMAND, 0)) {
+                    SystemPipSupport.CMD_TOGGLE_PAUSE -> viewModel.toggleMcpPause()
+                    SystemPipSupport.CMD_STOP -> viewModel.disconnectMcpBridge("Stopped from PiP")
+                    SystemPipSupport.CMD_APPROVE -> viewModel.approvePendingMcpAction()
+                }
+            }
+        }
+        ContextCompat.registerReceiver(
+            context,
+            pipReceiver,
+            IntentFilter(SystemPipSupport.ACTION_PIP_CONTROL),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        onDispose {
+            runCatching { context.unregisterReceiver(pipReceiver) }
+        }
+    }
+
+    val enterSystemPip: (() -> Unit)? = remember(activity, pipSupported, state.mcpBridge, activeTab, shouldAutoEnterPip) {
+        if (activity != null && pipSupported) {
+            {
+                val entered = SystemPipSupport.tryEnterPip(
+                    activity = activity,
+                    mcpState = state.mcpBridge,
+                    activeTab = activeTab,
+                    autoEnter = shouldAutoEnterPip
+                )
+                if (!entered) {
+                    viewModel.showMessage("Picture-in-Picture is not available right now.")
+                }
+            }
+        } else {
+            null
+        }
+    }
 
     // Real connectivity monitor driving Offline Companion & Saved-for-later auto-load
     DisposableEffect(context) {
@@ -281,6 +389,58 @@ private fun MunsiBrowserApp(
             state.selectedExtensionId != null -> viewModel.selectExtensionDetails(null)
             else -> viewModel.goBack()
         }
+    }
+
+    if (isInPipMode) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.background)
+        ) {
+            if (!InternalUrls.isInternal(activeTab.url)) {
+                androidx.compose.runtime.key(activeTab.id) {
+                    GeckoBrowserHost(
+                        tab = activeTab,
+                        settings = state.settings,
+                        existingSession = viewModel.getSession(activeTab.id),
+                        savedSessionState = viewModel.getSavedSessionState(activeTab.id),
+                        onSessionStateChanged = viewModel::saveSessionState,
+                        onRegisterSession = viewModel::registerSession,
+                        onReplaceSession = viewModel::replaceSession,
+                        onOpenPopupSession = viewModel::openPopupSession,
+                        onCloseSessionTab = viewModel::closeTab,
+                        onTabUpdated = viewModel::updateTabState,
+                        onPageVisited = viewModel::recordPageVisit,
+                        onNetworkRequest = viewModel::recordNetworkRequest,
+                        onFullScreenChanged = { fs -> isFullScreenVideo = fs },
+                        onNotice = viewModel::showMessage,
+                        isOffline = state.isOffline,
+                        isDarkMode = isDarkTheme,
+                        offlineQueue = state.offlineQueue,
+                        onSaveForLater = viewModel::queueOfflineInput,
+                        onOpenQueued = viewModel::openOfflineQueueItem,
+                        onRemoveQueued = viewModel::removeOfflineQueueItem,
+                        onDownloadStarted = viewModel::recordDownloadStarted
+                    )
+                }
+            } else {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = activeTab.title.ifBlank { "Pip Pip" },
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
+            SystemPipStatusOverlay(
+                tab = activeTab,
+                mcpState = state.mcpBridge
+            )
+        }
+        return
     }
 
     Scaffold(
@@ -673,27 +833,57 @@ private fun MunsiBrowserApp(
                         viewModel.setShowAgentPanel(false)
                         viewModel.navigate(InternalUrls.MCP_BRIDGE)
                     },
-                    onClose = { viewModel.setShowAgentPanel(false) },
+                    startInMuseLive = lastAgentInMuseLive,
+                    onMuseModeChanged = { inMuse -> lastAgentInMuseLive = inMuse },
+                    onFullscreenChanged = { fs -> isAgentFullscreen = fs },
+                    onEnterSystemPip = enterSystemPip,
+                    onClose = {
+                        isAgentFullscreen = false
+                        viewModel.setShowAgentPanel(false)
+                    },
                     modifier = Modifier.align(androidx.compose.ui.Alignment.BottomCenter)
                 )
+
+                // In-app Reverse PiP: floating mini browser preview while Agent/Muse Live is fullscreen
+                if (isAgentFullscreen) {
+                    FloatingBrowserPipCard(
+                        tab = activeTab,
+                        mcpStatus = state.mcpBridge.status,
+                        onSwitchToBrowser = {
+                            isAgentFullscreen = false
+                            showMuseMiniPill = true
+                            viewModel.setShowAgentPanel(false)
+                        }
+                    )
+                }
             }
 
             val hasActiveBgTabs = state.bgAgentTabs.any {
                 it.status == com.example.agent.BgAgentTabProgress.Status.LOADING ||
                     it.status == com.example.agent.BgAgentTabProgress.Status.EXTRACTING
             }
-            if (!state.showAgentPanel && !state.showTabSwitcher &&
-                (state.agentRunning || state.agentCaptchaHandover || hasActiveBgTabs)
-            ) {
+            val showAgentPipPill = !state.showAgentPanel && !state.showTabSwitcher && (
+                state.agentRunning ||
+                    state.agentCaptchaHandover ||
+                    hasActiveBgTabs ||
+                    (showMuseMiniPill && !(state.mcpBridge.isActive && state.mcpBridge.showLiveOverlay))
+                )
+            if (showAgentPipPill) {
                 FloatingAgentPill(
                     isRunning = state.agentRunning,
                     currentStep = state.agentStep,
                     captchaHandover = state.agentCaptchaHandover,
                     handoverReadyToResume = state.agentHandoverReadyToResume,
                     bgAgentTabs = state.bgAgentTabs,
-                    onExpand = { viewModel.setShowAgentPanel(true) },
+                    museLiveActive = lastAgentInMuseLive || showMuseMiniPill,
+                    mcpStatus = state.mcpBridge.status,
+                    onExpand = {
+                        showMuseMiniPill = false
+                        viewModel.setShowAgentPanel(true)
+                    },
                     onHandBack = viewModel::resumeAgentAfterCaptcha,
-                    onStop = viewModel::stopAgent
+                    onStop = viewModel::stopAgent,
+                    onDismiss = { showMuseMiniPill = false }
                 )
             }
 
@@ -705,6 +895,7 @@ private fun MunsiBrowserApp(
                     onApprove = viewModel::approvePendingMcpAction,
                     onDeny = viewModel::denyPendingMcpAction,
                     onOpenSettings = { viewModel.navigate(InternalUrls.MCP_BRIDGE) },
+                    onEnterPip = enterSystemPip,
                     onMinimize = { viewModel.setMcpShowLiveOverlay(false) },
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -802,7 +993,8 @@ private fun MunsiBrowserApp(
                             viewModel.showMessage("No browser available to open this page externally.")
                         }
                     }
-                }
+                },
+                onEnterPip = enterSystemPip
             )
 
             // Animated wave / thumbs-up mascot reaction banner on completed download

@@ -52,6 +52,7 @@ MAX_PROMPT_CHARS = 2000
 MAX_PROMPT_QUEUE = 20
 PING_TIMEOUT_SECONDS = 15.0
 ALLOWED_KEYS = {"Enter", "Escape", "Tab", "Backspace", "ArrowDown", "ArrowUp"}
+ALLOWED_KEYS_MAP = {k.lower(): k for k in ALLOWED_KEYS}
 ALLOWED_SCROLL_DIRS = {"down", "up", "top", "bottom"}
 
 
@@ -524,6 +525,57 @@ def build_mcp_server(hub: AndroidBridgeHub, host: str, port: int) -> FastMCP:
         return await hub.call_tool("open_url", _with_tab_id({"url": clean_url}, tabId))
 
     @mcp.tool()
+    async def open_new_tab(url: str = "", switchToTab: bool = True, isIncognito: bool = False) -> dict[str, Any]:
+        """Open a new browser tab in Pip Pip (optional http/https URL, without losing the current tab)."""
+        args: dict[str, Any] = {
+            "switchToTab": bool(switchToTab),
+            "isIncognito": bool(isIncognito),
+        }
+        clean_url = url.strip()
+        if clean_url:
+            if not _is_valid_http_url(clean_url):
+                raise ValueError("Only valid http:// and https:// URLs are allowed.")
+            args["url"] = clean_url
+        return await hub.call_tool("open_new_tab", args)
+
+    @mcp.tool()
+    async def switch_tab(tabId: str) -> dict[str, Any]:
+        """Switch the active main browser tab by tabId."""
+        clean_id = tabId.strip()
+        if not clean_id:
+            raise ValueError("tabId is required.")
+        return await hub.call_tool("switch_tab", {"tabId": clean_id})
+
+    @mcp.tool()
+    async def close_tab(tabId: str = "") -> dict[str, Any]:
+        """Close a browser tab by tabId (or the active tab if omitted)."""
+        return await hub.call_tool("close_tab", _with_tab_id({}, tabId))
+
+    @mcp.tool()
+    async def search_web(query: str, newTab: bool = False, tabId: str = "") -> dict[str, Any]:
+        """Search the web using Pip Pip's configured search engine."""
+        clean_query = query.strip()[:300]
+        if not clean_query:
+            raise ValueError("Search query cannot be empty.")
+        args: dict[str, Any] = {"query": clean_query, "newTab": bool(newTab)}
+        return await hub.call_tool("search_web", _with_tab_id(args, tabId))
+
+    @mcp.tool()
+    async def go_back(tabId: str = "") -> dict[str, Any]:
+        """Navigate back in history on the active tab or tabId."""
+        return await hub.call_tool("go_back", _with_tab_id({}, tabId))
+
+    @mcp.tool()
+    async def go_forward(tabId: str = "") -> dict[str, Any]:
+        """Navigate forward in history on the active tab or tabId."""
+        return await hub.call_tool("go_forward", _with_tab_id({}, tabId))
+
+    @mcp.tool()
+    async def reload(tabId: str = "") -> dict[str, Any]:
+        """Reload the active tab or tabId."""
+        return await hub.call_tool("reload", _with_tab_id({}, tabId))
+
+    @mcp.tool()
     async def click_element(snapshotId: int, targetId: int, expectedLabel: str, tabId: str = "") -> dict[str, Any]:
         """Click an element referenced by a recent snapshot (approval-gated on device)."""
         return await hub.call_tool(
@@ -573,8 +625,8 @@ def build_mcp_server(hub: AndroidBridgeHub, host: str, port: int) -> FastMCP:
     @mcp.tool()
     async def press_key(key: str, tabId: str = "") -> dict[str, Any]:
         """Send a safe key (Enter, Escape, Tab, Backspace, ArrowDown, ArrowUp)."""
-        clean_key = key.strip()
-        if clean_key not in ALLOWED_KEYS:
+        clean_key = ALLOWED_KEYS_MAP.get(key.strip().lower())
+        if clean_key is None:
             raise ValueError(f"Key must be one of: {', '.join(sorted(ALLOWED_KEYS))}")
         return await hub.call_tool("press_key", _with_tab_id({"key": clean_key}, tabId))
 

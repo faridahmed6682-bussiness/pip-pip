@@ -196,11 +196,11 @@ fun GeckoBrowserHost(
         val ctx = attachedContext
         if (pending == null) return@rememberLauncherForActivityResult
         val (prompt, result) = pending
-        if (activityResult.resultCode != Activity.RESULT_OK || activityResult.data == null || ctx == null) {
+        val data = activityResult.data
+        if (activityResult.resultCode != Activity.RESULT_OK || data == null || ctx == null) {
             result.complete(prompt.dismiss())
             return@rememberLauncherForActivityResult
         }
-        val data = activityResult.data!!
         val uris = buildList {
             val clipData = data.clipData
             if (clipData != null && clipData.itemCount > 0) {

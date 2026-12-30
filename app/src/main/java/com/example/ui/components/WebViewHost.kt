@@ -126,11 +126,11 @@ fun WebViewHost(
         val callback = fileChooserCallback
         fileChooserCallback = null
         if (callback == null) return@rememberLauncherForActivityResult
-        if (activityResult.resultCode != Activity.RESULT_OK || activityResult.data == null) {
+        val data = activityResult.data
+        if (activityResult.resultCode != Activity.RESULT_OK || data == null) {
             callback.onReceiveValue(null)
             return@rememberLauncherForActivityResult
         }
-        val data = activityResult.data!!
         val uris = buildList {
             val clipData = data.clipData
             if (clipData != null && clipData.itemCount > 0) {

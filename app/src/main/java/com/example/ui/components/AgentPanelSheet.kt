@@ -3,6 +3,7 @@ package com.example.ui.components
 import android.app.Activity
 import android.content.Intent
 import android.speech.RecognizerIntent
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -31,6 +32,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -57,6 +59,8 @@ import androidx.compose.material.icons.filled.Badge
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DocumentScanner
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -164,14 +168,15 @@ data class PendingAgentApproval(
     val reason: String
 )
 
-private enum class AgentSheetDetent { MINIMIZED, COMPACT, EXPANDED }
+private enum class AgentSheetDetent { MINIMIZED, COMPACT, EXPANDED, FULLSCREEN }
 
 /**
  * Professional collapsible Pip Pip Agent floating sheet.
- * Supports 3 smooth detents:
+ * Supports 4 smooth detents:
  *  - MINIMIZED: floating dock bar keeping ~85% of the live webpage visible, with input + voice + send always reachable.
  *  - COMPACT: balanced split showing webpage above and chat/controls below (default).
  *  - EXPANDED: tall reader view for multi-source research comparisons & citations.
+ *  - FULLSCREEN: full-screen workspace ideal for Muse Live chat and long agent threads.
  */
 @Composable
 fun AgentPanelOverlay(
@@ -219,6 +224,10 @@ fun AgentPanelOverlay(
     onMusePanelOpened: () -> Unit = {},
     onSendPromptToMuse: (String) -> Unit = {},
     onOpenMcpBridge: () -> Unit = {},
+    startInMuseLive: Boolean = false,
+    onMuseModeChanged: (Boolean) -> Unit = {},
+    onFullscreenChanged: (Boolean) -> Unit = {},
+    onEnterSystemPip: (() -> Unit)? = null,
     onClose: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -231,9 +240,27 @@ fun AgentPanelOverlay(
     var showAuditDialog by remember { mutableStateOf(false) }
     var showAddRecipeDialog by remember { mutableStateOf(false) }
     var showMuseDialog by remember { mutableStateOf(false) }
-    var showMuseLivePane by remember { mutableStateOf(false) }
+    var showMuseLivePane by remember { mutableStateOf(startInMuseLive) }
     var speakingMessageId by remember { mutableStateOf<String?>(null) }
     var ttsReady by remember { mutableStateOf(false) }
+
+    LaunchedEffect(detent) {
+        onFullscreenChanged(detent == AgentSheetDetent.FULLSCREEN)
+    }
+
+    LaunchedEffect(showMuseLivePane) {
+        onMuseModeChanged(showMuseLivePane)
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            onFullscreenChanged(false)
+        }
+    }
+
+    BackHandler(enabled = detent == AgentSheetDetent.FULLSCREEN) {
+        detent = AgentSheetDetent.COMPACT
+    }
 
     val context = LocalContext.current
     var ttsInstance by remember { mutableStateOf<TextToSpeech?>(null) }
@@ -316,20 +343,29 @@ fun AgentPanelOverlay(
         label = "pulse_alpha"
     )
 
+    val isFullscreen = detent == AgentSheetDetent.FULLSCREEN
     BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
+            .then(if (isFullscreen) Modifier.fillMaxSize() else Modifier)
             .padding(horizontal = if (detent == AgentSheetDetent.MINIMIZED) 10.dp else 0.dp)
-            .padding(bottom = if (detent == AgentSheetDetent.MINIMIZED) 8.dp else 4.dp),
+            .padding(
+                bottom = when (detent) {
+                    AgentSheetDetent.MINIMIZED -> 8.dp
+                    AgentSheetDetent.FULLSCREEN -> 0.dp
+                    else -> 4.dp
+                }
+            ),
         contentAlignment = Alignment.BottomCenter
     ) {
         val compactTargetHeight = (maxHeight * 0.44f).coerceIn(270.dp, 340.dp)
-        val expandedTargetHeight = (maxHeight * 0.78f).coerceIn(380.dp, 580.dp)
+        val expandedTargetHeight = (maxHeight * 0.76f).coerceIn(380.dp, 580.dp)
         val bodyHeight by animateDpAsState(
             targetValue = when (detent) {
                 AgentSheetDetent.MINIMIZED -> 0.dp
                 AgentSheetDetent.COMPACT -> compactTargetHeight
                 AgentSheetDetent.EXPANDED -> expandedTargetHeight
+                AgentSheetDetent.FULLSCREEN -> maxHeight
             },
             animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
             label = "agent_body_height"
@@ -342,24 +378,31 @@ fun AgentPanelOverlay(
                 MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.70f)
             )
         )
-        val shape = if (detent == AgentSheetDetent.MINIMIZED) {
-            RoundedCornerShape(24.dp)
-        } else {
-            RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+        val shape = when (detent) {
+            AgentSheetDetent.MINIMIZED -> RoundedCornerShape(24.dp)
+            AgentSheetDetent.FULLSCREEN -> RoundedCornerShape(0.dp)
+            else -> RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
         }
 
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
-                .widthIn(max = 620.dp)
+                .then(
+                    if (isFullscreen) Modifier.fillMaxSize()
+                    else Modifier.widthIn(max = 620.dp)
+                )
                 .testTag("agent_panel_sheet"),
             shape = shape,
-            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.97f),
-            tonalElevation = 10.dp,
-            shadowElevation = 16.dp,
-            border = BorderStroke(1.dp, borderBrush)
+            color = MaterialTheme.colorScheme.surface.copy(alpha = if (isFullscreen) 1f else 0.97f),
+            tonalElevation = if (isFullscreen) 0.dp else 10.dp,
+            shadowElevation = if (isFullscreen) 0.dp else 16.dp,
+            border = if (isFullscreen) null else BorderStroke(1.dp, borderBrush)
         ) {
-            Column(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(if (isFullscreen) Modifier.fillMaxSize() else Modifier)
+            ) {
                 // Sleek drag handle + tap-to-cycle detent
                 Box(
                     modifier = Modifier
@@ -379,6 +422,7 @@ fun AgentPanelOverlay(
                                 onDragEnd = {
                                     if (dragAccumulator > 36f) {
                                         detent = when (detent) {
+                                            AgentSheetDetent.FULLSCREEN -> AgentSheetDetent.COMPACT
                                             AgentSheetDetent.EXPANDED -> AgentSheetDetent.COMPACT
                                             AgentSheetDetent.COMPACT -> AgentSheetDetent.MINIMIZED
                                             AgentSheetDetent.MINIMIZED -> AgentSheetDetent.MINIMIZED
@@ -387,7 +431,8 @@ fun AgentPanelOverlay(
                                         detent = when (detent) {
                                             AgentSheetDetent.MINIMIZED -> AgentSheetDetent.COMPACT
                                             AgentSheetDetent.COMPACT -> AgentSheetDetent.EXPANDED
-                                            AgentSheetDetent.EXPANDED -> AgentSheetDetent.EXPANDED
+                                            AgentSheetDetent.EXPANDED -> AgentSheetDetent.FULLSCREEN
+                                            AgentSheetDetent.FULLSCREEN -> AgentSheetDetent.FULLSCREEN
                                         }
                                     }
                                     dragAccumulator = 0f
@@ -397,8 +442,9 @@ fun AgentPanelOverlay(
                         .clickable {
                             detent = when (detent) {
                                 AgentSheetDetent.MINIMIZED -> AgentSheetDetent.COMPACT
-                                AgentSheetDetent.COMPACT -> AgentSheetDetent.EXPANDED
-                                AgentSheetDetent.EXPANDED -> AgentSheetDetent.MINIMIZED
+                                AgentSheetDetent.COMPACT -> AgentSheetDetent.FULLSCREEN
+                                AgentSheetDetent.EXPANDED -> AgentSheetDetent.FULLSCREEN
+                                AgentSheetDetent.FULLSCREEN -> AgentSheetDetent.COMPACT
                             }
                         }
                         .padding(top = 8.dp, bottom = 4.dp)
@@ -531,28 +577,6 @@ fun AgentPanelOverlay(
                         }
                     } else if (detent != AgentSheetDetent.MINIMIZED) {
                         IconButton(
-                            onClick = { showAuditDialog = true },
-                            modifier = Modifier.testTag("agent_audit_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.History,
-                                contentDescription = "Agent run history",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(19.dp)
-                            )
-                        }
-                        IconButton(
-                            onClick = onOpenAutofill,
-                            modifier = Modifier.testTag("agent_autofill_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Badge,
-                                contentDescription = "Autofill profile vault",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(19.dp)
-                            )
-                        }
-                        IconButton(
                             onClick = onOpenKeys,
                             modifier = Modifier.testTag("agent_keys_button")
                         ) {
@@ -580,13 +604,45 @@ fun AgentPanelOverlay(
                         }
                     }
 
-                    // Minimize / Expand toggle
+                    // Fullscreen toggle right beside the API Key icon (Compact <-> Fullscreen)
+                    IconButton(
+                        onClick = {
+                            detent = if (detent == AgentSheetDetent.FULLSCREEN) {
+                                AgentSheetDetent.COMPACT
+                            } else {
+                                AgentSheetDetent.FULLSCREEN
+                            }
+                        },
+                        modifier = Modifier.testTag("agent_fullscreen_button")
+                    ) {
+                        Icon(
+                            imageVector = if (detent == AgentSheetDetent.FULLSCREEN) {
+                                Icons.Default.FullscreenExit
+                            } else {
+                                Icons.Default.Fullscreen
+                            },
+                            contentDescription = if (detent == AgentSheetDetent.FULLSCREEN) {
+                                "Exit fullscreen"
+                            } else {
+                                "Expand to fullscreen"
+                            },
+                            tint = if (detent == AgentSheetDetent.FULLSCREEN) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.size(21.dp)
+                        )
+                    }
+
+                    // Minimize / Restore toggle
                     IconButton(
                         onClick = {
                             detent = when (detent) {
                                 AgentSheetDetent.MINIMIZED -> AgentSheetDetent.COMPACT
                                 AgentSheetDetent.COMPACT -> AgentSheetDetent.MINIMIZED
                                 AgentSheetDetent.EXPANDED -> AgentSheetDetent.MINIMIZED
+                                AgentSheetDetent.FULLSCREEN -> AgentSheetDetent.MINIMIZED
                             }
                         },
                         modifier = Modifier.testTag("agent_minimize_button")
@@ -598,7 +654,7 @@ fun AgentPanelOverlay(
                                 Icons.Default.KeyboardArrowDown
                             },
                             contentDescription = if (detent == AgentSheetDetent.MINIMIZED) {
-                                "Expand agent panel"
+                                "Restore agent panel"
                             } else {
                                 "Minimize agent panel"
                             },
@@ -637,12 +693,13 @@ fun AgentPanelOverlay(
                 AnimatedVisibility(
                     visible = detent != AgentSheetDetent.MINIMIZED,
                     enter = expandVertically(spring(stiffness = Spring.StiffnessMediumLow)) + fadeIn(),
-                    exit = shrinkVertically(spring(stiffness = Spring.StiffnessMedium)) + fadeOut()
+                    exit = shrinkVertically(spring(stiffness = Spring.StiffnessMedium)) + fadeOut(),
+                    modifier = if (isFullscreen) Modifier.weight(1f).fillMaxWidth() else Modifier.fillMaxWidth()
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(bodyHeight)
+                            .then(if (isFullscreen) Modifier.fillMaxSize() else Modifier.height(bodyHeight))
                     ) {
                         // Sleek Agent vs Muse Live switcher right under header
                         Row(
@@ -743,6 +800,7 @@ fun AgentPanelOverlay(
                                 onUpdateMuseUrl = onUpdateMuseUrl,
                                 onOpenMcpBridge = onOpenMcpBridge,
                                 onOpenDispatchDialog = { showMuseDialog = true },
+                                onEnterSystemPip = onEnterSystemPip,
                                 modifier = Modifier
                                     .weight(1f)
                                     .fillMaxWidth()
@@ -867,17 +925,30 @@ fun AgentPanelOverlay(
                                 testTag = "agent_autofill_chip"
                             )
                             CompactToolPill(
-                                label = if (detent == AgentSheetDetent.EXPANDED) "Compact" else "Tall",
-                                icon = if (detent == AgentSheetDetent.EXPANDED) {
-                                    Icons.Default.KeyboardArrowDown
+                                label = "Logs",
+                                icon = Icons.Default.History,
+                                onClick = { showAuditDialog = true },
+                                testTag = "agent_audit_chip"
+                            )
+                            CompactToolPill(
+                                label = when (detent) {
+                                    AgentSheetDetent.FULLSCREEN -> "Compact"
+                                    AgentSheetDetent.EXPANDED -> "Full"
+                                    else -> "Tall"
+                                },
+                                icon = if (detent == AgentSheetDetent.FULLSCREEN) {
+                                    Icons.Default.FullscreenExit
+                                } else if (detent == AgentSheetDetent.EXPANDED) {
+                                    Icons.Default.Fullscreen
                                 } else {
                                     Icons.Default.KeyboardArrowUp
                                 },
                                 onClick = {
-                                    detent = if (detent == AgentSheetDetent.EXPANDED) {
-                                        AgentSheetDetent.COMPACT
-                                    } else {
-                                        AgentSheetDetent.EXPANDED
+                                    detent = when (detent) {
+                                        AgentSheetDetent.COMPACT -> AgentSheetDetent.EXPANDED
+                                        AgentSheetDetent.EXPANDED -> AgentSheetDetent.FULLSCREEN
+                                        AgentSheetDetent.FULLSCREEN -> AgentSheetDetent.COMPACT
+                                        AgentSheetDetent.MINIMIZED -> AgentSheetDetent.COMPACT
                                     }
                                 },
                                 testTag = "agent_resize_chip"

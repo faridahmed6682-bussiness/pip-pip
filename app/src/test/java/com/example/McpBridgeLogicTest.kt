@@ -1,5 +1,6 @@
 package com.example
 
+import com.example.mcp.McpBridgeConfig
 import com.example.mcp.McpBridgeLogic
 import com.example.mcp.McpToolKind
 import org.junit.Assert.assertEquals
@@ -227,5 +228,127 @@ class McpBridgeLogicTest {
         val withReason = byteArrayOf(0x03, 0xE8.toByte()) + "Replaced".toByteArray(Charsets.UTF_8)
         assertEquals("Server closed (1000): Replaced", McpBridgeLogic.parseCloseFrameReason(withReason))
     }
-}
 
+    @Test
+    fun fullBrowserMcpTools_areRegisteredAndDescribed() {
+        val byName = McpBridgeLogic.TOOL_SPECS.associateBy { it.name }
+        val newTools = listOf(
+            "open_new_tab",
+            "switch_tab",
+            "close_tab",
+            "search_web",
+            "go_back",
+            "go_forward",
+            "reload"
+        )
+        val helloTools = McpBridgeLogic.HELLO_TOOLS.toSet()
+        newTools.forEach { name ->
+            assertTrue("Missing tool spec for $name", byName.containsKey(name))
+            assertTrue("Hello payload missing tool $name", name in helloTools)
+            assertEquals(McpToolKind.WRITE, McpBridgeLogic.classifyTool(name))
+        }
+        assertTrue(
+            McpBridgeLogic.buildApprovalDescription("open_new_tab", "new tab", "", "https://example.com", "")
+                .contains("example.com")
+        )
+        assertTrue(
+            McpBridgeLogic.buildApprovalDescription("search_web", "google.com", "Google", "", "Dhaka weather")
+                .contains("Dhaka weather")
+        )
+        assertTrue(
+            McpBridgeLogic.buildApprovalDescription("switch_tab", "example.com", "Docs", "", "")
+                .contains("Docs")
+        )
+        assertTrue(
+            McpBridgeLogic.buildApprovalDescription("close_tab", "example.com", "News", "", "")
+                .contains("News")
+        )
+        assertTrue(
+            McpBridgeLogic.buildApprovalDescription("go_back", "example.com", "", "", "")
+                .contains("back")
+        )
+        assertTrue(
+            McpBridgeLogic.buildApprovalDescription("go_forward", "example.com", "", "", "")
+                .contains("forward")
+        )
+        assertTrue(
+            McpBridgeLogic.buildApprovalDescription("reload", "example.com", "", "", "")
+                .contains("Reload")
+        )
+    }
+
+    @Test
+    fun requiresApproval_smartModeDefaultAndStrictOverride() {
+        // Default config uses Smart Mode (alwaysAskWriteActions = false)
+        assertFalse(McpBridgeConfig().alwaysAskWriteActions)
+
+        // Read tools follow autoAllowReadTools
+        assertFalse(McpBridgeLogic.requiresApproval("read_page", alwaysAskAllWrites = false, autoAllowReadTools = true))
+        assertTrue(McpBridgeLogic.requiresApproval("read_page", alwaysAskAllWrites = false, autoAllowReadTools = false))
+
+        // Safe navigation, tab management, search, scroll, press_key auto-allow in Smart Mode
+        listOf(
+            "open_url", "navigate", "open_new_tab", "switch_tab", "close_tab",
+            "search_web", "go_back", "go_forward", "reload", "scroll"
+        ).forEach { tool ->
+            assertFalse(
+                "Expected Smart Mode to auto-allow $tool",
+                McpBridgeLogic.requiresApproval(tool, alwaysAskAllWrites = false, autoAllowReadTools = true)
+            )
+        }
+        assertFalse(
+            McpBridgeLogic.requiresApproval("press_key", alwaysAskAllWrites = false, autoAllowReadTools = true, keyArg = "Enter")
+        )
+
+        // Safe clicks, typing, selects auto-allow (including Close button on a checkout URL)
+        assertFalse(
+            McpBridgeLogic.requiresApproval("click_element", alwaysAskAllWrites = false, autoAllowReadTools = true, targetLabel = "Next page")
+        )
+        assertFalse(
+            McpBridgeLogic.requiresApproval("click_element", alwaysAskAllWrites = false, autoAllowReadTools = true, targetLabel = "Search")
+        )
+        assertFalse(
+            McpBridgeLogic.requiresApproval(
+                "click_element",
+                alwaysAskAllWrites = false,
+                autoAllowReadTools = true,
+                targetLabel = "Close",
+                targetUrl = "https://shop.example.com/checkout"
+            )
+        )
+        assertFalse(
+            McpBridgeLogic.requiresApproval("type_text", alwaysAskAllWrites = false, autoAllowReadTools = true, targetLabel = "Search", rawText = "laptop")
+        )
+        assertFalse(
+            McpBridgeLogic.requiresApproval("select_option", alwaysAskAllWrites = false, autoAllowReadTools = true, targetLabel = "City", rawText = "Dhaka")
+        )
+
+        // Risky clicks (English & Bengali), submit, screenshot, vault/sensitive typing, unknown tools require approval
+        listOf("Pay Now", "Delete Account", "Send Message", "অর্ডার করুন", "জমা দিন").forEach { riskyLabel ->
+            assertTrue(
+                "Expected approval for click label '$riskyLabel'",
+                McpBridgeLogic.requiresApproval("click_element", alwaysAskAllWrites = false, autoAllowReadTools = true, targetLabel = riskyLabel)
+            )
+        }
+        assertTrue(McpBridgeLogic.requiresApproval("submit_form", alwaysAskAllWrites = false, autoAllowReadTools = true))
+        assertTrue(McpBridgeLogic.requiresApproval("capture_screenshot", alwaysAskAllWrites = false, autoAllowReadTools = true))
+        assertTrue(
+            McpBridgeLogic.requiresApproval("type_text", alwaysAskAllWrites = false, autoAllowReadTools = true, targetLabel = "ID", rawText = "{{VAULT:nid}}")
+        )
+        assertTrue(
+            McpBridgeLogic.requiresApproval("type_text", alwaysAskAllWrites = false, autoAllowReadTools = true, targetLabel = "Password", rawText = "secret")
+        )
+        assertTrue(
+            McpBridgeLogic.requiresApproval("type_text", alwaysAskAllWrites = false, autoAllowReadTools = true, targetLabel = "OTP", rawText = "123456")
+        )
+        assertTrue(
+            McpBridgeLogic.requiresApproval("select_option", alwaysAskAllWrites = false, autoAllowReadTools = true, targetLabel = "Action", rawText = "Delete account")
+        )
+        assertTrue(McpBridgeLogic.requiresApproval("future_unknown_tool", alwaysAskAllWrites = false, autoAllowReadTools = true))
+
+        // Strict Mode forces approval on all write tools
+        assertTrue(McpBridgeLogic.requiresApproval("scroll", alwaysAskAllWrites = true, autoAllowReadTools = true))
+        assertTrue(McpBridgeLogic.requiresApproval("open_new_tab", alwaysAskAllWrites = true, autoAllowReadTools = true))
+        assertTrue(McpBridgeLogic.requiresApproval("click_element", alwaysAskAllWrites = true, autoAllowReadTools = true, targetLabel = "Next page"))
+    }
+}

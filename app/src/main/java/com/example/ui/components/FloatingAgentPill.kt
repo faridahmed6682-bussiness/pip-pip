@@ -54,8 +54,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.material.icons.filled.Close
 import com.example.agent.AgentSafetyGuard
 import com.example.agent.BgAgentTabProgress
+import com.example.mcp.McpConnectionStatus
+import com.example.ui.theme.MintGreen
 import com.example.ui.theme.SafeGreen
 import com.example.ui.theme.ShieldRed
 import com.example.ui.theme.WarningAmber
@@ -73,9 +76,12 @@ fun FloatingAgentPill(
     captchaHandover: Boolean,
     handoverReadyToResume: Boolean,
     bgAgentTabs: List<BgAgentTabProgress>,
+    museLiveActive: Boolean = false,
+    mcpStatus: McpConnectionStatus = McpConnectionStatus.OFFLINE,
     onExpand: () -> Unit,
     onHandBack: () -> Unit,
     onStop: () -> Unit,
+    onDismiss: () -> Unit = onStop,
     modifier: Modifier = Modifier
 ) {
     val pulseTransition = rememberInfiniteTransition(label = "pip_pill_pulse")
@@ -86,10 +92,14 @@ fun FloatingAgentPill(
         label = "pip_pill_alpha"
     )
 
+    val isAgentActive = isRunning || captchaHandover || bgAgentTabs.isNotEmpty()
     val statusColor = when {
         captchaHandover && handoverReadyToResume -> SafeGreen
         captchaHandover -> WarningAmber
         isRunning -> SafeGreen
+        mcpStatus == McpConnectionStatus.ONLINE -> MintGreen
+        mcpStatus == McpConnectionStatus.PAUSED -> WarningAmber
+        museLiveActive -> MaterialTheme.colorScheme.primary
         else -> MaterialTheme.colorScheme.primary
     }
 
@@ -100,7 +110,10 @@ fun FloatingAgentPill(
             val done = bgAgentTabs.count { it.status == BgAgentTabProgress.Status.DONE }
             "Tabs $done/${bgAgentTabs.size}"
         }
-        else -> "Agent $currentStep/${AgentSafetyGuard.MAX_AGENT_STEPS}"
+        isRunning -> "Agent $currentStep/${AgentSafetyGuard.MAX_AGENT_STEPS}"
+        mcpStatus == McpConnectionStatus.ONLINE -> "Muse • Live"
+        mcpStatus == McpConnectionStatus.PAUSED -> "Muse • Paused"
+        else -> "Muse Live"
     }
 
     BoxWithConstraints(
@@ -209,21 +222,35 @@ fun FloatingAgentPill(
                     }
                 }
 
-                IconButton(
-                    onClick = onStop,
-                    modifier = Modifier.testTag("pip_pill_stop_button")
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(30.dp)
-                            .clip(CircleShape)
-                            .background(ShieldRed.copy(alpha = 0.92f)),
-                        contentAlignment = Alignment.Center
+                if (isAgentActive) {
+                    IconButton(
+                        onClick = onStop,
+                        modifier = Modifier.testTag("pip_pill_stop_button")
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .background(ShieldRed.copy(alpha = 0.92f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Stop,
+                                contentDescription = "Stop Agent",
+                                tint = Color.White,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                } else {
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.testTag("pip_pill_dismiss_button")
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Stop,
-                            contentDescription = "Stop Agent",
-                            tint = Color.White,
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Hide Muse mini pill",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(16.dp)
                         )
                     }

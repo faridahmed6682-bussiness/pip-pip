@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -60,6 +61,7 @@ fun McpLiveOverlay(
     onApprove: () -> Unit,
     onDeny: () -> Unit,
     onOpenSettings: () -> Unit,
+    onEnterPip: (() -> Unit)? = null,
     onMinimize: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -181,6 +183,20 @@ fun McpLiveOverlay(
                                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                                 maxLines = 1
                             )
+                        }
+
+                        if (onEnterPip != null) {
+                            IconButton(
+                                onClick = onEnterPip,
+                                modifier = Modifier.testTag("mcp_overlay_pip_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.PictureInPictureAlt,
+                                    contentDescription = "Enter system Picture-in-Picture",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
 
                         IconButton(

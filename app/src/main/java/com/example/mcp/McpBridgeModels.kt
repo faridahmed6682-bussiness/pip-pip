@@ -1,6 +1,7 @@
 package com.example.mcp
 
 import com.example.agent.AgentAutofillLogic
+import com.example.agent.AgentSafetyGuard
 import org.json.JSONObject
 import java.net.URI
 import java.security.MessageDigest
@@ -36,7 +37,7 @@ data class McpBridgeConfig(
     val endpointUrl: String = "",
     val token: String = "",
     val autoAllowReadTools: Boolean = true,
-    val alwaysAskWriteActions: Boolean = true,
+    val alwaysAskWriteActions: Boolean = false,
     val vaultMaskingEnabled: Boolean = true,
     val allowBackgroundBridge: Boolean = false,
     val autoWakeOnLaunch: Boolean = true,
@@ -152,6 +153,51 @@ object McpBridgeLogic {
             McpToolKind.READ
         } else {
             McpToolKind.WRITE
+        }
+    }
+
+    /**
+     * Risk-based approval gate matching Muse's own browser defaults:
+     *  - Read tools follow [autoAllowReadTools].
+     *  - When [alwaysAskAllWrites] (Strict Mode) is enabled, every write tool prompts.
+     *  - In default Smart Mode, browsing/tabs/search/scroll/normal clicks & typing run
+     *    silently; approval is only requested for high-risk actions (pay, delete, send,
+     *    explicit submit, vault/sensitive fields, screenshots, and unknown tools).
+     *  - `press_key("Enter")` is allowed upfront and guarded by the live DOM safety net.
+     */
+    fun requiresApproval(
+        toolName: String,
+        alwaysAskAllWrites: Boolean,
+        autoAllowReadTools: Boolean,
+        targetLabel: String = "",
+        targetUrl: String = "",
+        rawText: String = "",
+        keyArg: String = ""
+    ): Boolean {
+        val norm = toolName.trim().lowercase(Locale.ROOT)
+        if (classifyTool(norm) == McpToolKind.READ) {
+            return !autoAllowReadTools
+        }
+        if (alwaysAskAllWrites) return true
+
+        return when (norm) {
+            "capture_screenshot", "submit_form" -> true
+            "type", "type_text" -> {
+                rawText.contains("{{VAULT:", ignoreCase = true) ||
+                    AgentSafetyGuard.isSensitiveField(type = "", ariaLabel = targetLabel)
+            }
+            "click", "click_element" -> {
+                AgentSafetyGuard.evaluateApprovalRequirement(norm, targetLabel, targetUrl = "") != null
+            }
+            "select", "select_option" -> {
+                AgentSafetyGuard.evaluateApprovalRequirement(norm, "$targetLabel $rawText", targetUrl = "") != null
+            }
+            "press_key" -> false
+            "open_url", "navigate",
+            "open_new_tab", "switch_tab", "close_tab",
+            "search_web", "go_back", "go_forward", "reload",
+            "scroll" -> false
+            else -> true
         }
     }
 
@@ -302,6 +348,26 @@ object McpBridgeLogic {
         val site = targetHost.ifBlank { "this site" }
         return when (toolName.lowercase(Locale.ROOT)) {
             "open_url", "navigate" -> "Open ${extractHostLabel(url)} in Pip Pip?"
+            "open_new_tab" -> {
+                if (url.isNotBlank()) "Open new tab at ${extractHostLabel(url)} in Pip Pip?"
+                else "Open a new tab in Pip Pip?"
+            }
+            "switch_tab" -> {
+                val label = expectedLabel.ifBlank { "another tab" }
+                "Switch active tab to \"$label\"?"
+            }
+            "close_tab" -> {
+                val label = expectedLabel.ifBlank { site }
+                "Close tab \"$label\"?"
+            }
+            "search_web" -> {
+                val engine = expectedLabel.ifBlank { "the web" }
+                val preview = maskedText.take(48)
+                "Search $engine for \"$preview\"?"
+            }
+            "go_back" -> "Navigate back on $site?"
+            "go_forward" -> "Navigate forward on $site?"
+            "reload" -> "Reload $site in Pip Pip?"
             "click", "click_element" -> {
                 val target = expectedLabel.ifBlank { "element" }
                 "Click \"$target\" on $site?"
@@ -383,6 +449,43 @@ object McpBridgeLogic {
             description = "Navigate the active tab (or tabId) to an http/https URL.",
             requiredArgs = listOf("url"),
             argTypes = mapOf("url" to "string", "tabId" to "string")
+        ),
+        McpToolSpec(
+            name = "open_new_tab",
+            description = "Open a new browser tab (optionally loading an http/https URL without losing the current tab).",
+            argTypes = mapOf("url" to "string", "switchToTab" to "boolean", "isIncognito" to "boolean")
+        ),
+        McpToolSpec(
+            name = "switch_tab",
+            description = "Switch the active browser tab by tabId.",
+            requiredArgs = listOf("tabId"),
+            argTypes = mapOf("tabId" to "string")
+        ),
+        McpToolSpec(
+            name = "close_tab",
+            description = "Close a browser tab by tabId (or the active tab if omitted).",
+            argTypes = mapOf("tabId" to "string")
+        ),
+        McpToolSpec(
+            name = "search_web",
+            description = "Search using Pip Pip's configured search engine in the current or a new tab.",
+            requiredArgs = listOf("query"),
+            argTypes = mapOf("query" to "string", "newTab" to "boolean", "tabId" to "string")
+        ),
+        McpToolSpec(
+            name = "go_back",
+            description = "Navigate back in history on the active tab or tabId.",
+            argTypes = mapOf("tabId" to "string")
+        ),
+        McpToolSpec(
+            name = "go_forward",
+            description = "Navigate forward in history on the active tab or tabId.",
+            argTypes = mapOf("tabId" to "string")
+        ),
+        McpToolSpec(
+            name = "reload",
+            description = "Reload the active tab or tabId.",
+            argTypes = mapOf("tabId" to "string")
         ),
         McpToolSpec(
             name = "click_element",
@@ -483,25 +586,32 @@ object McpBridgeLogic {
         }.toString()
     }
 
+    val HELLO_TOOLS: List<String> = listOf(
+        "ping",
+        "get_active_tab",
+        "list_tabs",
+        "snapshot",
+        "read_page",
+        "extract_tables",
+        "capture_screenshot",
+        "open_url",
+        "open_new_tab",
+        "switch_tab",
+        "close_tab",
+        "search_web",
+        "go_back",
+        "go_forward",
+        "reload",
+        "click_element",
+        "type_text",
+        "select_option",
+        "submit_form",
+        "press_key",
+        "scroll"
+    )
+
     fun buildHelloMessage(appVersion: String = "1.0.0"): String {
-        val tools = org.json.JSONArray(
-            listOf(
-                "ping",
-                "get_active_tab",
-                "list_tabs",
-                "snapshot",
-                "read_page",
-                "extract_tables",
-                "capture_screenshot",
-                "open_url",
-                "click_element",
-                "type_text",
-                "select_option",
-                "submit_form",
-                "press_key",
-                "scroll"
-            )
-        )
+        val tools = org.json.JSONArray(HELLO_TOOLS)
         return JSONObject().apply {
             put("jsonrpc", "2.0")
             put("method", "bridge/hello")

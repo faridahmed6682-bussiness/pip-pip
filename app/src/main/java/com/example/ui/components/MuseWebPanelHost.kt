@@ -19,6 +19,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
@@ -77,6 +78,7 @@ fun MuseWebPanelHost(
     onUpdateMuseUrl: (String) -> Unit,
     onOpenMcpBridge: () -> Unit,
     onOpenDispatchDialog: () -> Unit,
+    onEnterSystemPip: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     var showUrlDialog by remember { mutableStateOf(false) }
@@ -268,6 +270,19 @@ fun MuseWebPanelHost(
                     tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(17.dp)
                 )
+            }
+            if (onEnterSystemPip != null) {
+                IconButton(
+                    onClick = onEnterSystemPip,
+                    modifier = Modifier.testTag("muse_panel_system_pip_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.PictureInPictureAlt,
+                        contentDescription = "Enter system Picture-in-Picture",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(17.dp)
+                    )
+                }
             }
             if (session != null) {
                 IconButton(

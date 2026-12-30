@@ -408,8 +408,8 @@ fun McpBridgeControlScreen(
                         )
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         McpToggleRow(
-                            title = "Always Ask for Write Actions",
-                            subtitle = "Pause and show Deny / Approve before clicking, typing, submitting, or navigating.",
+                            title = "Strict Mode: Ask on Every Action",
+                            subtitle = "Off (recommended): auto-allows browsing, tabs, search, scroll, and normal clicks — still asks before pay, send, delete, vault/login, submit, and screenshots.",
                             checked = bridgeState.config.alwaysAskWriteActions,
                             onCheckedChange = onSetAlwaysAskWrite,
                             tag = "mcp_toggle_ask_write"

@@ -43,6 +43,7 @@ import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
@@ -113,6 +114,7 @@ fun OverflowMenuOverlay(
     onOpenFindInPage: () -> Unit,
     onSharePage: () -> Unit,
     onOpenInChromeTab: () -> Unit,
+    onEnterPip: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     var showMoreTools by remember(visible) { mutableStateOf(false) }
@@ -414,10 +416,22 @@ fun OverflowMenuOverlay(
                                 )
                             }
 
+                            if (onEnterPip != null) {
+                                MenuActionRow(
+                                    icon = Icons.Default.PictureInPictureAlt,
+                                    iconTint = MintGreen,
+                                    iconBg = MintGreen.copy(alpha = 0.14f),
+                                    title = "Picture-in-Picture",
+                                    subtitle = "Float Pip Pip over other apps",
+                                    testTag = "menu_pip_mode",
+                                    onClick = { onDismiss(); onEnterPip() }
+                                )
+                            }
+
                             MenuActionRow(
                                 icon = Icons.Default.Code,
-                                iconTint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                iconBg = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                iconTint = ElectricIndigo,
+                                iconBg = ElectricIndigo.copy(alpha = 0.14f),
                                 title = "More tools",
                                 trailingChevron = true,
                                 testTag = "menu_more_tools",

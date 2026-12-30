@@ -26,7 +26,7 @@ object McpBridgeVault {
     private const val K_ENDPOINT = "enc_endpoint"
     private const val K_TOKEN = "enc_token"
     private const val K_AUTO_READ = "auto_allow_read"
-    private const val K_ASK_WRITE = "always_ask_write"
+    private const val K_ASK_WRITE = "strict_ask_all_writes"
     private const val K_VAULT_MASK = "vault_masking"
     private const val K_ALLOW_BG = "allow_background"
     private const val K_AUTO_WAKE = "auto_wake_on_launch"
@@ -43,7 +43,7 @@ object McpBridgeVault {
             endpointUrl = decrypt(prefs.getString(K_ENDPOINT, null)),
             token = token,
             autoAllowReadTools = prefs.getBoolean(K_AUTO_READ, true),
-            alwaysAskWriteActions = prefs.getBoolean(K_ASK_WRITE, true),
+            alwaysAskWriteActions = prefs.getBoolean(K_ASK_WRITE, false),
             vaultMaskingEnabled = prefs.getBoolean(K_VAULT_MASK, true),
             allowBackgroundBridge = prefs.getBoolean(K_ALLOW_BG, false),
             autoWakeOnLaunch = prefs.getBoolean(K_AUTO_WAKE, true),
