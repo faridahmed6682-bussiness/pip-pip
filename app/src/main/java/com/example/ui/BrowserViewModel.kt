@@ -85,6 +85,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -99,7 +101,6 @@ data class BrowserUiState(
     val extensions: List<BrowserExtension> = DefaultData.defaultExtensions,
     val flags: List<BrowserFlag> = DefaultData.defaultFlags,
     val consoleLogs: List<ConsoleLogEntry> = emptyList(),
-    val networkLogs: List<NetworkLogEntry> = emptyList(),
     val inspectedDom: String = "",
     val inspectedStorage: String = "",
     val showTabSwitcher: Boolean = false,
@@ -197,23 +198,51 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     private val sessions = mutableMapOf<String, GeckoSession>()
     private val savedSessionStates = mutableMapOf<String, GeckoSession.SessionState>()
+    private val _networkLogs = MutableStateFlow<List<NetworkLogEntry>>(emptyList())
+    val networkLogs: StateFlow<List<NetworkLogEntry>> = _networkLogs.asStateFlow()
+    private val networkLock = Any()
+    private val networkLogBuffer = ArrayDeque<NetworkLogEntry>(128)
+    private val pendingBlockedByTab = mutableMapOf<String, Int>()
+    private val pendingDomainsByTab = mutableMapOf<String, LinkedHashSet<String>>()
+    private val seenDomainsByTab = mutableMapOf<String, LinkedHashSet<String>>()
+    private var pendingTotalBlocked = 0L
+    private var lastPersistedBlockedCount = 0L
+    private var networkFlushJob: Job? = null
 
     init {
         viewModelScope.launch {
-            val settings = store.loadSettings()
-            val bookmarks = store.loadBookmarks()
-            val history = store.loadHistory()
-            val extensions = store.loadExtensions()
-            val flags = store.loadFlags()
-            val savedCheckpoint = store.loadAgentCheckpoint()?.takeIf { it.canResume }
-            val offlineQueue = store.loadOfflineQueue()
-            val downloads = store.loadDownloads()
-            val aiKeyConfig = AgentKeyVault.load(application.applicationContext)
-            val autofillProfile = AgentAutofillVault.load(application.applicationContext)
-            val cachedActions = AgentActionCacheStore.load(application.applicationContext)
-            val agentRecipes = store.loadAgentRecipes()
-            val agentAuditLog = store.loadAgentAuditLog()
-            val mcpConfig = McpBridgeVault.load(application.applicationContext)
+            val appCtx = application.applicationContext
+            val settingsDef = async(Dispatchers.IO) { store.loadSettings() }
+            val bookmarksDef = async(Dispatchers.IO) { store.loadBookmarks() }
+            val historyDef = async(Dispatchers.IO) { store.loadHistory() }
+            val extensionsDef = async(Dispatchers.IO) { store.loadExtensions() }
+            val flagsDef = async(Dispatchers.IO) { store.loadFlags() }
+            val checkpointDef = async(Dispatchers.IO) { store.loadAgentCheckpoint()?.takeIf { it.canResume } }
+            val offlineQueueDef = async(Dispatchers.IO) { store.loadOfflineQueue() }
+            val downloadsDef = async(Dispatchers.IO) { store.loadDownloads() }
+            val aiKeyDef = async(Dispatchers.IO) { AgentKeyVault.load(appCtx) }
+            val autofillDef = async(Dispatchers.IO) { AgentAutofillVault.load(appCtx) }
+            val cacheDef = async(Dispatchers.IO) { AgentActionCacheStore.load(appCtx) }
+            val recipesDef = async(Dispatchers.IO) { store.loadAgentRecipes() }
+            val auditDef = async(Dispatchers.IO) { store.loadAgentAuditLog() }
+            val mcpDef = async(Dispatchers.IO) { McpBridgeVault.load(appCtx) }
+
+            val settings = settingsDef.await()
+            val bookmarks = bookmarksDef.await()
+            val history = historyDef.await()
+            val extensions = extensionsDef.await()
+            val flags = flagsDef.await()
+            val savedCheckpoint = checkpointDef.await()
+            val offlineQueue = offlineQueueDef.await()
+            val downloads = downloadsDef.await()
+            val aiKeyConfig = aiKeyDef.await()
+            val autofillProfile = autofillDef.await()
+            val cachedActions = cacheDef.await()
+            val agentRecipes = recipesDef.await()
+            val agentAuditLog = auditDef.await()
+            val mcpConfig = mcpDef.await()
+
+            lastPersistedBlockedCount = settings.totalBlockedSinceInstall
 
             val syncedSettings = settings.copy(
                 bottomToolbar = flags.firstOrNull { it.id == "android-bottom-bar" }?.enabled ?: settings.bottomToolbar,
@@ -253,6 +282,25 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             }
             if (mcpConfig.autoWakeOnLaunch && mcpConfig.endpointUrl.isNotBlank()) {
                 wakeMcpServerAndConnect(mcpConfig.endpointUrl)
+            }
+
+            // Keep content.js MutationObserver OFF by default; enable only when Agent or MCP bridge is live.
+            viewModelScope.launch {
+                _uiState
+                    .map { it.agentRunning || it.mcpBridge.status == McpConnectionStatus.ONLINE }
+                    .distinctUntilChanged()
+                    .collect { active ->
+                        GeckoEngine.setBridgeObserverActive(active)
+                    }
+            }
+
+            // Pre-warm GeckoRuntime softly when user is still idle on the New Tab Page.
+            viewModelScope.launch {
+                delay(900L)
+                val current = _uiState.value
+                if (current.activeTab.url == InternalUrls.NEW_TAB) {
+                    GeckoEngine.preWarmRuntime(appCtx, current.settings)
+                }
             }
         }
     }
@@ -315,8 +363,39 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private fun enforceWarmSessionCap(activeTabId: String) {
+        val state = _uiState.value
+        val toHibernate = BrowserCompatPolicy.selectWarmTabsToHibernate(
+            tabs = state.tabs,
+            activeTabId = activeTabId,
+            sessionTabIds = sessions.keys.toSet(),
+            maxWarmBackgroundTabs = BrowserCompatPolicy.DEFAULT_MAX_WARM_BG_SESSIONS
+        )
+        if (toHibernate.isEmpty()) return
+        val hibernatedIds = mutableSetOf<String>()
+        toHibernate.forEach { tabId ->
+            sessions.remove(tabId)?.let { session ->
+                GeckoEngine.hibernateSession(session)
+                hibernatedIds.add(tabId)
+            }
+        }
+        if (hibernatedIds.isEmpty()) return
+        _uiState.update { current ->
+            current.copy(
+                tabs = current.tabs.map { tab ->
+                    if (tab.id in hibernatedIds) {
+                        tab.copy(isHibernated = true, isLoading = false, progress = 0)
+                    } else {
+                        tab
+                    }
+                }
+            )
+        }
+    }
+
     fun openPopupSession(isIncognito: Boolean): GeckoSession {
         val state = _uiState.value
+        val previousTabId = state.activeTabId
         val newTab = BrowserTab(
             url = "about:blank",
             title = if (isIncognito) "Incognito tab" else "New tab",
@@ -328,7 +407,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             isIncognito = isIncognito,
             isDesktopSite = false
         )
+        sessions[previousTabId]?.let { runCatching { it.setActive(false) } }
         sessions[newTab.id] = session
+        runCatching { session.setActive(true) }
         val openedDuringAgent = state.agentRunning
         _uiState.update { s ->
             s.copy(
@@ -340,6 +421,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 isIncognitoSwitcherFilter = isIncognito
             )
         }
+        enforceWarmSessionCap(newTab.id)
         if (openedDuringAgent) {
             appendAgentMessage(
                 "system",
@@ -409,13 +491,30 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
 
         if (!isInternal) {
-            sessions[tab.id]?.loadUri(url)
+            savedSessionStates.remove(tab.id)
+            synchronized(networkLock) {
+                seenDomainsByTab.remove(tab.id)
+                pendingDomainsByTab.remove(tab.id)
+                pendingBlockedByTab.remove(tab.id)
+            }
+            val session = sessions[tab.id] ?: GeckoEngine.createSession(
+                context = getApplication(),
+                settings = _uiState.value.settings,
+                isIncognito = tab.isIncognito,
+                isDesktopSite = tab.isDesktopSite
+            ).also { created ->
+                sessions[tab.id] = created
+            }
+            runCatching { session.setActive(true) }
+            GeckoEngine.markUrlRequested(session, url)
+            session.loadUri(url)
         } else if (url == InternalUrls.DEVTOOLS) {
             refreshDevToolsSnapshot()
         }
     }
 
     fun openNewTab(url: String = InternalUrls.NEW_TAB, isIncognito: Boolean = false) {
+        val previousTabId = _uiState.value.activeTabId
         val isInternal = InternalUrls.isInternal(url)
         val initialTitle = when {
             !isInternal -> ContentBlocker.extractHost(url).ifEmpty { url }
@@ -429,6 +528,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             isLoading = !isInternal,
             progress = if (isInternal) 0 else 10
         )
+        sessions[previousTabId]?.let { runCatching { it.setActive(false) } }
         _uiState.update { state ->
             state.copy(
                 tabs = state.tabs + newTab,
@@ -440,12 +540,16 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 selectedExtensionId = null
             )
         }
+        enforceWarmSessionCap(newTab.id)
     }
 
     fun selectTab(tabId: String) {
+        val previousTabId = _uiState.value.activeTabId
         val now = System.currentTimeMillis()
+        var switched = false
         _uiState.update { state ->
             val target = state.tabs.firstOrNull { it.id == tabId } ?: return@update state
+            switched = true
             state.copy(
                 tabs = state.tabs.map {
                     if (it.id == tabId) it.copy(isHibernated = false, lastActiveAt = now) else it
@@ -457,6 +561,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 isIncognitoSwitcherFilter = target.isIncognito,
                 selectedExtensionId = null
             )
+        }
+        if (switched) {
+            if (previousTabId != tabId) {
+                sessions[previousTabId]?.let { runCatching { it.setActive(false) } }
+            }
+            sessions[tabId]?.let { runCatching { it.setActive(true) } }
+            enforceWarmSessionCap(tabId)
         }
     }
 
@@ -608,19 +719,39 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         canGoForward: Boolean? = null
     ) {
         _uiState.update { state ->
-            val updated = state.tabs.map { t ->
-                if (t.id == tabId) {
-                    t.copy(
-                        url = url ?: t.url,
-                        title = title ?: t.title,
-                        isLoading = isLoading ?: t.isLoading,
-                        progress = progress ?: t.progress,
-                        canGoBack = canGoBack ?: t.canGoBack,
-                        canGoForward = canGoForward ?: t.canGoForward
-                    )
-                } else t
-            }
+            val idx = state.tabs.indexOfFirst { it.id == tabId }
             val latestWebUrl = if (url != null && !InternalUrls.isInternal(url)) url else state.lastWebUrl
+            if (idx < 0) {
+                return@update if (latestWebUrl == state.lastWebUrl) state else state.copy(lastWebUrl = latestWebUrl)
+            }
+            val t = state.tabs[idx]
+            val nextUrl = url ?: t.url
+            val nextTitle = title ?: t.title
+            val nextLoading = isLoading ?: t.isLoading
+            val nextProgress = progress ?: t.progress
+            val nextBack = canGoBack ?: t.canGoBack
+            val nextForward = canGoForward ?: t.canGoForward
+            val tabChanged = nextUrl != t.url ||
+                nextTitle != t.title ||
+                nextLoading != t.isLoading ||
+                nextProgress != t.progress ||
+                nextBack != t.canGoBack ||
+                nextForward != t.canGoForward
+            if (!tabChanged && latestWebUrl == state.lastWebUrl) return@update state
+            val updated = if (tabChanged) {
+                state.tabs.toMutableList().apply {
+                    this[idx] = t.copy(
+                        url = nextUrl,
+                        title = nextTitle,
+                        isLoading = nextLoading,
+                        progress = nextProgress,
+                        canGoBack = nextBack,
+                        canGoForward = nextForward
+                    )
+                }
+            } else {
+                state.tabs
+            }
             state.copy(tabs = updated, lastWebUrl = latestWebUrl)
         }
     }
@@ -642,29 +773,96 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun recordNetworkRequest(tabId: String, requestUrl: String, blocked: Boolean) {
         val host = ContentBlocker.extractHost(requestUrl)
         if (host.isEmpty()) return
+        val devToolsOpen = _uiState.value.activeTab.url == InternalUrls.DEVTOOLS
+        val shouldScheduleFlush: Boolean
+        synchronized(networkLock) {
+            if (!blocked) {
+                val seen = seenDomainsByTab.getOrPut(tabId) { LinkedHashSet() }
+                val isNewDomain = seen.size < 60 && seen.add(host)
+                if (!isNewDomain && !devToolsOpen) return
+                if (isNewDomain) {
+                    pendingDomainsByTab.getOrPut(tabId) { LinkedHashSet() }.add(host)
+                }
+            } else {
+                pendingBlockedByTab[tabId] = (pendingBlockedByTab[tabId] ?: 0) + 1
+                pendingTotalBlocked += 1L
+            }
+            networkLogBuffer.addFirst(NetworkLogEntry(url = requestUrl, host = host, blocked = blocked))
+            while (networkLogBuffer.size > 120) {
+                networkLogBuffer.removeLast()
+            }
+            shouldScheduleFlush = networkFlushJob?.isActive != true
+            if (shouldScheduleFlush) {
+                networkFlushJob = viewModelScope.launch {
+                    delay(450L)
+                    flushNetworkTelemetry()
+                }
+            }
+        }
+    }
+
+    private fun flushNetworkTelemetry() {
+        val snapshotLogs: List<NetworkLogEntry>
+        val blockedDeltas: Map<String, Int>
+        val domainDeltas: Map<String, Set<String>>
+        val totalBlockedDelta: Long
+        synchronized(networkLock) {
+            snapshotLogs = networkLogBuffer.toList()
+            blockedDeltas = if (pendingBlockedByTab.isEmpty()) emptyMap() else HashMap(pendingBlockedByTab)
+            domainDeltas = if (pendingDomainsByTab.isEmpty()) emptyMap() else pendingDomainsByTab.mapValues { it.value.toSet() }
+            totalBlockedDelta = pendingTotalBlocked
+            pendingBlockedByTab.clear()
+            pendingDomainsByTab.clear()
+            pendingTotalBlocked = 0L
+        }
+        _networkLogs.value = snapshotLogs
+        if (blockedDeltas.isEmpty() && domainDeltas.isEmpty() && totalBlockedDelta == 0L) return
+
+        var settingsToPersist: BrowserSettings? = null
         _uiState.update { state ->
+            var tabsChanged = false
             val updatedTabs = state.tabs.map { t ->
-                if (t.id == tabId) {
-                    t.copy(
-                        blockedCount = if (blocked) t.blockedCount + 1 else t.blockedCount,
-                        connectedDomains = if (!blocked && t.connectedDomains.size < 60) t.connectedDomains + host else t.connectedDomains
-                    )
-                } else t
+                val bDelta = blockedDeltas[t.id] ?: 0
+                val dDelta = domainDeltas[t.id]
+                if (bDelta == 0 && dDelta.isNullOrEmpty()) {
+                    t
+                } else {
+                    val nextDomains = if (!dDelta.isNullOrEmpty() && t.connectedDomains.size < 60) {
+                        (t.connectedDomains + dDelta).take(60).toSet()
+                    } else {
+                        t.connectedDomains
+                    }
+                    val nextBlocked = t.blockedCount + bDelta
+                    if (nextBlocked != t.blockedCount || nextDomains.size != t.connectedDomains.size) {
+                        tabsChanged = true
+                        t.copy(blockedCount = nextBlocked, connectedDomains = nextDomains)
+                    } else {
+                        t
+                    }
+                }
             }
-            val newSettings = if (blocked) {
-                state.settings.copy(totalBlockedSinceInstall = state.settings.totalBlockedSinceInstall + 1)
-            } else state.settings
-
-            if (blocked && newSettings.totalBlockedSinceInstall % 5L == 0L) {
-                viewModelScope.launch { store.saveSettings(newSettings) }
+            val newSettings = if (totalBlockedDelta > 0L) {
+                val updatedTotal = state.settings.totalBlockedSinceInstall + totalBlockedDelta
+                val candidate = state.settings.copy(totalBlockedSinceInstall = updatedTotal)
+                if (updatedTotal - lastPersistedBlockedCount >= 10L) {
+                    lastPersistedBlockedCount = updatedTotal
+                    settingsToPersist = candidate
+                }
+                candidate
+            } else {
+                state.settings
             }
-
-            val entry = NetworkLogEntry(url = requestUrl, host = host, blocked = blocked)
-            state.copy(
-                tabs = updatedTabs,
-                settings = newSettings,
-                networkLogs = (listOf(entry) + state.networkLogs).take(120)
-            )
+            if (!tabsChanged && newSettings === state.settings) {
+                state
+            } else {
+                state.copy(
+                    tabs = if (tabsChanged) updatedTabs else state.tabs,
+                    settings = newSettings
+                )
+            }
+        }
+        settingsToPersist?.let { toSave ->
+            viewModelScope.launch(Dispatchers.IO) { store.saveSettings(toSave) }
         }
     }
 
@@ -723,10 +921,19 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
         GeckoEngine.clearAllBrowsingData()
         runCatching { context.cacheDir.deleteRecursively() }
+        synchronized(networkLock) {
+            networkFlushJob?.cancel()
+            networkFlushJob = null
+            networkLogBuffer.clear()
+            pendingBlockedByTab.clear()
+            pendingDomainsByTab.clear()
+            seenDomainsByTab.clear()
+            pendingTotalBlocked = 0L
+        }
+        _networkLogs.value = emptyList()
         _uiState.update {
             it.copy(
                 history = emptyList(),
-                networkLogs = emptyList(),
                 consoleLogs = emptyList(),
                 snackbarMessage = "Cleared history, cookies, cache & site storage"
             )
@@ -3416,9 +3623,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 }
             },
             onMessage = { raw ->
-                viewModelScope.launch {
+                viewModelScope.launch(Dispatchers.IO) {
                     if (mcpTransport !== transport) return@launch
-                    handleIncomingMcpMessage(raw)
+                    handleIncomingMcpMessage(raw, transport)
                 }
             },
             onClosed = { reason ->
@@ -3482,7 +3689,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val t = mcpTransport
         mcpTransport = null
         if (t != null) {
-            t.close(reason)
+            viewModelScope.launch(Dispatchers.IO) { t.close(reason) }
         }
         _uiState.update {
             it.copy(
@@ -3665,12 +3872,19 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private suspend fun handleIncomingMcpMessage(raw: String) {
-        val transport = mcpTransport ?: return
+    private suspend fun sendMcpText(transport: McpWebSocketTransport, payload: String): Boolean =
+        withContext(Dispatchers.IO) {
+            transport.sendText(payload)
+        }
+
+    private suspend fun handleIncomingMcpMessage(raw: String, transport: McpWebSocketTransport) {
+        if (mcpTransport !== transport) return
         val json = runCatching { JSONObject(raw) }.getOrNull() ?: return
         val id = if (json.has("id") && !json.isNull("id")) json.opt("id") else null
         val method = json.optString("method").trim()
         if (method.isEmpty()) return
+
+        try {
 
         // Standard MCP lifecycle & discovery methods
         if (method == "notifications/initialized" || method == "bridge/pong" || method == "bridge/ping") return
@@ -3697,13 +3911,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         if (method == "initialize") {
             val reqVersion = json.optJSONObject("params")?.optString("protocolVersion")?.ifBlank { null }
                 ?: "2024-11-05"
-            transport.sendText(
+            sendMcpText(transport, 
                 McpBridgeLogic.buildJsonRpcResult(id, McpBridgeLogic.buildInitializeResult(reqVersion))
             )
             return
         }
         if (method == "tools/list") {
-            transport.sendText(
+            sendMcpText(transport, 
                 McpBridgeLogic.buildJsonRpcResult(id, McpBridgeLogic.buildToolsListResult())
             )
             return
@@ -3721,7 +3935,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
 
         if (toolName == "ping") {
-            transport.sendText(McpBridgeLogic.buildJsonRpcResult(id, JSONObject().put("ok", true).put("client", "pip-pip")))
+            sendMcpText(transport, McpBridgeLogic.buildJsonRpcResult(id, JSONObject().put("ok", true).put("client", "pip-pip")))
             return
         }
 
@@ -3734,7 +3948,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
         if (requestedTabId.isNotEmpty() && resolvedTab == null && toolName != "list_tabs" && toolName != "open_new_tab") {
             recordMcpActivity(toolName, "tab", "unknown tabId", McpActivityStatus.ERROR)
-            transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32004, "Browser tab '$requestedTabId' not found."))
+            sendMcpText(transport, McpBridgeLogic.buildJsonRpcError(id, -32004, "Browser tab '$requestedTabId' not found."))
             return
         }
         val targetTab = resolvedTab ?: state.activeTab
@@ -3761,28 +3975,28 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         // Reject invalid/unsafe navigation requests BEFORE prompting the user for approval
         if ((toolName == "open_url" || toolName == "navigate") && !McpBridgeLogic.isSafeNavigationUrl(targetUrl)) {
             recordMcpActivity(toolName, effectiveHost, "unsafe URL", McpActivityStatus.BLOCKED)
-            transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32602, "Only http:// and https:// URLs are allowed."))
+            sendMcpText(transport, McpBridgeLogic.buildJsonRpcError(id, -32602, "Only http:// and https:// URLs are allowed."))
             return
         }
         if (toolName == "open_new_tab" && rawUrlArg.isNotEmpty() && !McpBridgeLogic.isSafeNavigationUrl(rawUrlArg)) {
             recordMcpActivity(toolName, effectiveHost, "unsafe URL", McpActivityStatus.BLOCKED)
-            transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32602, "Only http:// and https:// URLs are allowed."))
+            sendMcpText(transport, McpBridgeLogic.buildJsonRpcError(id, -32602, "Only http:// and https:// URLs are allowed."))
             return
         }
         if (toolName == "search_web" && searchQueryArg.isEmpty()) {
             recordMcpActivity(toolName, effectiveHost, "empty query", McpActivityStatus.ERROR)
-            transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32602, "Search query cannot be empty."))
+            sendMcpText(transport, McpBridgeLogic.buildJsonRpcError(id, -32602, "Search query cannot be empty."))
             return
         }
         if (toolName == "switch_tab" && requestedTabId.isEmpty()) {
             recordMcpActivity(toolName, effectiveHost, "missing tabId", McpActivityStatus.ERROR)
-            transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32602, "tabId is required for switch_tab."))
+            sendMcpText(transport, McpBridgeLogic.buildJsonRpcError(id, -32602, "tabId is required for switch_tab."))
             return
         }
 
         if (state.mcpBridge.status == McpConnectionStatus.PAUSED) {
             recordMcpActivity(toolName, effectiveHost, "paused", McpActivityStatus.BLOCKED)
-            transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32001, "Bridge is paused by user."))
+            sendMcpText(transport, McpBridgeLogic.buildJsonRpcError(id, -32001, "Bridge is paused by user."))
             return
         }
 
@@ -3796,7 +4010,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             (targetUrl.isNotEmpty() && AgentWorkflowTools.isDomainBlockedByUser(targetUrl, state.settings.agentBlockedDomains))
         if (blocked) {
             recordMcpActivity(toolName, effectiveHost, "blocked domain", McpActivityStatus.BLOCKED)
-            transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32002, "Blocked by user domain policy on $effectiveHost."))
+            sendMcpText(transport, McpBridgeLogic.buildJsonRpcError(id, -32002, "Blocked by user domain policy on $effectiveHost."))
             return
         }
 
@@ -3846,7 +4060,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             )
             if (!approved) {
                 updateMcpActivityStatus(logId, McpActivityStatus.DENIED, "denied by user")
-                transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32003, "User denied action."))
+                sendMcpText(transport, McpBridgeLogic.buildJsonRpcError(id, -32003, "User denied action."))
                 return
             }
         }
@@ -3860,6 +4074,16 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             approvedByUser = needsApproval,
             transport = transport
         )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            runCatching {
+                sendMcpText(
+                    transport,
+                    McpBridgeLogic.buildJsonRpcError(id, -32603, t.message?.take(140) ?: "Internal bridge error")
+                )
+            }
+        }
     }
 
     private suspend fun requestMcpUserApproval(
@@ -3922,7 +4146,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     .put("title", redact(targetTab.title))
                     .put("isLoading", targetTab.isLoading)
                 updateMcpActivityStatus(logId, McpActivityStatus.OK, if (requestedTabId.isEmpty()) "active tab" else "tab ${targetTab.id.take(6)}")
-                transport.sendText(McpBridgeLogic.buildJsonRpcResult(id, res))
+                sendMcpText(transport, McpBridgeLogic.buildJsonRpcResult(id, res))
             }
             "list_tabs" -> {
                 val arr = JSONArray()
@@ -3936,13 +4160,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     )
                 }
                 updateMcpActivityStatus(logId, McpActivityStatus.OK, "${state.tabs.size} tabs")
-                transport.sendText(McpBridgeLogic.buildJsonRpcResult(id, JSONObject().put("tabs", arr)))
+                sendMcpText(transport, McpBridgeLogic.buildJsonRpcResult(id, JSONObject().put("tabs", arr)))
             }
             "open_url", "navigate" -> {
                 val url = args.optString("url").trim()
                 if (!McpBridgeLogic.isSafeNavigationUrl(url)) {
                     updateMcpActivityStatus(logId, McpActivityStatus.ERROR, "unsafe URL")
-                    transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32602, "Only http:// and https:// URLs are allowed."))
+                    sendMcpText(transport, McpBridgeLogic.buildJsonRpcError(id, -32602, "Only http:// and https:// URLs are allowed."))
                     return
                 }
                 withContext(Dispatchers.Main) {
@@ -3952,7 +4176,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     navigate(url)
                 }
                 updateMcpActivityStatus(logId, McpActivityStatus.OK, "opened")
-                transport.sendText(
+                sendMcpText(transport, 
                     McpBridgeLogic.buildJsonRpcResult(
                         id,
                         JSONObject().put("ok", true).put("tabId", targetTab.id).put("url", url)
@@ -3965,7 +4189,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 val isIncognito = args.optBoolean("isIncognito", false)
                 if (rawUrl.isNotEmpty() && !McpBridgeLogic.isSafeNavigationUrl(rawUrl)) {
                     updateMcpActivityStatus(logId, McpActivityStatus.ERROR, "unsafe URL")
-                    transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32602, "Only http:// and https:// URLs are allowed."))
+                    sendMcpText(transport, McpBridgeLogic.buildJsonRpcError(id, -32602, "Only http:// and https:// URLs are allowed."))
                     return
                 }
                 val finalUrl = if (rawUrl.isNotEmpty()) rawUrl else InternalUrls.NEW_TAB
@@ -4024,7 +4248,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
                 updateMcpActivityStatus(logId, McpActivityStatus.OK, if (switchToTab) "new tab" else "bg tab")
-                transport.sendText(
+                sendMcpText(transport, 
                     McpBridgeLogic.buildJsonRpcResult(
                         id,
                         JSONObject()
@@ -4039,14 +4263,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             "switch_tab" -> {
                 if (requestedTabId.isEmpty()) {
                     updateMcpActivityStatus(logId, McpActivityStatus.ERROR, "missing tabId")
-                    transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32602, "tabId is required for switch_tab."))
+                    sendMcpText(transport, McpBridgeLogic.buildJsonRpcError(id, -32602, "tabId is required for switch_tab."))
                     return
                 }
                 withContext(Dispatchers.Main) {
                     selectTab(targetTab.id)
                 }
                 updateMcpActivityStatus(logId, McpActivityStatus.OK, "switched")
-                transport.sendText(
+                sendMcpText(transport, 
                     McpBridgeLogic.buildJsonRpcResult(
                         id,
                         JSONObject()
@@ -4064,7 +4288,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     _uiState.value
                 }
                 updateMcpActivityStatus(logId, McpActivityStatus.OK, "closed tab")
-                transport.sendText(
+                sendMcpText(transport, 
                     McpBridgeLogic.buildJsonRpcResult(
                         id,
                         JSONObject()
@@ -4079,7 +4303,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 val query = args.optString("query").trim().take(300)
                 if (query.isEmpty()) {
                     updateMcpActivityStatus(logId, McpActivityStatus.ERROR, "empty query")
-                    transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32602, "Search query cannot be empty."))
+                    sendMcpText(transport, McpBridgeLogic.buildJsonRpcError(id, -32602, "Search query cannot be empty."))
                     return
                 }
                 val newTab = args.optBoolean("newTab", false)
@@ -4098,7 +4322,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
                 updateMcpActivityStatus(logId, McpActivityStatus.OK, "searched")
-                transport.sendText(
+                sendMcpText(transport, 
                     McpBridgeLogic.buildJsonRpcResult(
                         id,
                         JSONObject()
@@ -4127,7 +4351,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
                 updateMcpActivityStatus(logId, McpActivityStatus.OK, if (didNavigate) "back" else "at start")
-                transport.sendText(
+                sendMcpText(transport, 
                     McpBridgeLogic.buildJsonRpcResult(
                         id,
                         JSONObject()
@@ -4148,7 +4372,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
                 updateMcpActivityStatus(logId, McpActivityStatus.OK, if (didNavigate) "forward" else "at end")
-                transport.sendText(
+                sendMcpText(transport, 
                     McpBridgeLogic.buildJsonRpcResult(
                         id,
                         JSONObject()
@@ -4176,7 +4400,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
                 updateMcpActivityStatus(logId, McpActivityStatus.OK, if (didReload) "reloaded" else "internal page")
-                transport.sendText(
+                sendMcpText(transport, 
                     McpBridgeLogic.buildJsonRpcResult(
                         id,
                         JSONObject()
@@ -4189,13 +4413,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             "snapshot" -> {
                 if (session == null) {
                     updateMcpActivityStatus(logId, McpActivityStatus.ERROR, "no web tab")
-                    transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32004, "No active web tab."))
+                    sendMcpText(transport, McpBridgeLogic.buildJsonRpcError(id, -32004, "No active web tab."))
                     return
                 }
                 val snap = AgentGeckoBridge.takeSnapshot(session)
                 if (snap == null) {
                     updateMcpActivityStatus(logId, McpActivityStatus.ERROR, "bridge timeout")
-                    transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32005, "Failed to capture DOM snapshot."))
+                    sendMcpText(transport, McpBridgeLogic.buildJsonRpcError(id, -32005, "Failed to capture DOM snapshot."))
                     return
                 }
                 val res = JSONObject()
@@ -4206,18 +4430,18 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     .put("elementCount", snap.elements.size)
                     .put("compactDom", redact(snap.toCompactRefText(maxTextChars = 1200)))
                 updateMcpActivityStatus(logId, McpActivityStatus.OK, "${snap.elements.size} fields")
-                transport.sendText(McpBridgeLogic.buildJsonRpcResult(id, res))
+                sendMcpText(transport, McpBridgeLogic.buildJsonRpcResult(id, res))
             }
             "read_page" -> {
                 if (session == null) {
                     updateMcpActivityStatus(logId, McpActivityStatus.ERROR, "no web tab")
-                    transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32004, "No active web tab."))
+                    sendMcpText(transport, McpBridgeLogic.buildJsonRpcError(id, -32004, "No active web tab."))
                     return
                 }
                 val page = AgentGeckoBridge.readPageClean(session)
                 if (page == null) {
                     updateMcpActivityStatus(logId, McpActivityStatus.ERROR, "unreadable")
-                    transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32005, "Page text unavailable."))
+                    sendMcpText(transport, McpBridgeLogic.buildJsonRpcError(id, -32005, "Page text unavailable."))
                     return
                 }
                 val safeText = redact(page.text.take(6000))
@@ -4227,23 +4451,23 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     .put("chars", safeText.length)
                     .put("text", safeText)
                 updateMcpActivityStatus(logId, McpActivityStatus.OK, "${safeText.length} chars")
-                transport.sendText(McpBridgeLogic.buildJsonRpcResult(id, res))
+                sendMcpText(transport, McpBridgeLogic.buildJsonRpcResult(id, res))
             }
             "extract_tables" -> {
                 if (session == null) {
                     updateMcpActivityStatus(logId, McpActivityStatus.ERROR, "no web tab")
-                    transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32004, "No active web tab."))
+                    sendMcpText(transport, McpBridgeLogic.buildJsonRpcError(id, -32004, "No active web tab."))
                     return
                 }
                 val table = AgentGeckoBridge.extractTables(session)
                 if (table == null) {
                     updateMcpActivityStatus(logId, McpActivityStatus.OK, "no table")
-                    transport.sendText(McpBridgeLogic.buildJsonRpcResult(id, JSONObject().put("found", false)))
+                    sendMcpText(transport, McpBridgeLogic.buildJsonRpcResult(id, JSONObject().put("found", false)))
                     return
                 }
                 val csv = redact(AgentWorkflowTools.toCsv(table))
                 updateMcpActivityStatus(logId, McpActivityStatus.OK, "${table.totalRows} rows")
-                transport.sendText(
+                sendMcpText(transport, 
                     McpBridgeLogic.buildJsonRpcResult(
                         id,
                         JSONObject()
@@ -4257,7 +4481,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             "click", "click_element", "submit_form" -> {
                 if (session == null) {
                     updateMcpActivityStatus(logId, McpActivityStatus.ERROR, "no web tab")
-                    transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32004, "No active web tab."))
+                    sendMcpText(transport, McpBridgeLogic.buildJsonRpcError(id, -32004, "No active web tab."))
                     return
                 }
                 val snapId = args.optLong("snapshotId", 0L)
@@ -4266,19 +4490,19 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 val status = AgentGeckoBridge.clickElementGuarded(session, snapId, targetId, expected)
                 val ok = status is DomActionStatus.Success
                 updateMcpActivityStatus(logId, if (ok) McpActivityStatus.OK else McpActivityStatus.ERROR, if (ok) "clicked" else status.toString().take(24))
-                transport.sendText(McpBridgeLogic.buildJsonRpcResult(id, JSONObject().put("ok", ok).put("status", if (ok) "OK" else status.toString().take(60))))
+                sendMcpText(transport, McpBridgeLogic.buildJsonRpcResult(id, JSONObject().put("ok", ok).put("status", if (ok) "OK" else status.toString().take(60))))
             }
             "type", "type_text" -> {
                 if (session == null) {
                     updateMcpActivityStatus(logId, McpActivityStatus.ERROR, "no web tab")
-                    transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32004, "No active web tab."))
+                    sendMcpText(transport, McpBridgeLogic.buildJsonRpcError(id, -32004, "No active web tab."))
                     return
                 }
                 val rawText = args.optString("text", "")
                 val resolution = AgentAutofillLogic.resolveVaultPlaceholders(rawText, targetTab.url, profile)
                 if (resolution is AgentAutofillLogic.VaultResolution.Blocked) {
                     updateMcpActivityStatus(logId, McpActivityStatus.BLOCKED, "vault scope")
-                    transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32006, resolution.reason))
+                    sendMcpText(transport, McpBridgeLogic.buildJsonRpcError(id, -32006, resolution.reason))
                     return
                 }
                 val resolved = resolution as AgentAutofillLogic.VaultResolution.Resolved
@@ -4292,12 +4516,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 val ok = status is DomActionStatus.Success
                 val summary = if (resolved.keysUsed.isNotEmpty()) "vault ref" else if (ok) "typed" else "failed"
                 updateMcpActivityStatus(logId, if (ok) McpActivityStatus.OK else McpActivityStatus.ERROR, summary)
-                transport.sendText(McpBridgeLogic.buildJsonRpcResult(id, JSONObject().put("ok", ok).put("masked", resolved.displayMasked)))
+                sendMcpText(transport, McpBridgeLogic.buildJsonRpcResult(id, JSONObject().put("ok", ok).put("masked", resolved.displayMasked)))
             }
             "select", "select_option" -> {
                 if (session == null) {
                     updateMcpActivityStatus(logId, McpActivityStatus.ERROR, "no web tab")
-                    transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32004, "No active web tab."))
+                    sendMcpText(transport, McpBridgeLogic.buildJsonRpcError(id, -32004, "No active web tab."))
                     return
                 }
                 val status = AgentGeckoBridge.selectOptionGuarded(
@@ -4309,12 +4533,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 )
                 val ok = status is DomActionStatus.Success
                 updateMcpActivityStatus(logId, if (ok) McpActivityStatus.OK else McpActivityStatus.ERROR, if (ok) "selected" else "failed")
-                transport.sendText(McpBridgeLogic.buildJsonRpcResult(id, JSONObject().put("ok", ok)))
+                sendMcpText(transport, McpBridgeLogic.buildJsonRpcResult(id, JSONObject().put("ok", ok)))
             }
             "press_key" -> {
                 if (session == null) {
                     updateMcpActivityStatus(logId, McpActivityStatus.ERROR, "no web tab")
-                    transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32004, "No active web tab."))
+                    sendMcpText(transport, McpBridgeLogic.buildJsonRpcError(id, -32004, "No active web tab."))
                     return
                 }
                 val key = args.optString("key", "Enter")
@@ -4330,40 +4554,40 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     )
                     if (!approved) {
                         updateMcpActivityStatus(logId, McpActivityStatus.DENIED, "denied by user")
-                        transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32003, "User denied submit action."))
+                        sendMcpText(transport, McpBridgeLogic.buildJsonRpcError(id, -32003, "User denied submit action."))
                         return
                     }
                     status = AgentGeckoBridge.pressKey(session, key, allowApprovedSubmit = true)
                 }
                 val ok = status is DomActionStatus.Success
                 updateMcpActivityStatus(logId, if (ok) McpActivityStatus.OK else McpActivityStatus.ERROR, if (ok) "key sent" else "blocked")
-                transport.sendText(McpBridgeLogic.buildJsonRpcResult(id, JSONObject().put("ok", ok)))
+                sendMcpText(transport, McpBridgeLogic.buildJsonRpcResult(id, JSONObject().put("ok", ok)))
             }
             "scroll" -> {
                 if (session == null) {
                     updateMcpActivityStatus(logId, McpActivityStatus.ERROR, "no web tab")
-                    transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32004, "No active web tab."))
+                    sendMcpText(transport, McpBridgeLogic.buildJsonRpcError(id, -32004, "No active web tab."))
                     return
                 }
                 val ok = AgentGeckoBridge.scrollPage(session, args.optString("direction", "down"))
                 updateMcpActivityStatus(logId, if (ok) McpActivityStatus.OK else McpActivityStatus.ERROR, "scrolled")
-                transport.sendText(McpBridgeLogic.buildJsonRpcResult(id, JSONObject().put("ok", ok)))
+                sendMcpText(transport, McpBridgeLogic.buildJsonRpcResult(id, JSONObject().put("ok", ok)))
             }
             "capture_screenshot" -> {
                 if (session == null) {
                     updateMcpActivityStatus(logId, McpActivityStatus.ERROR, "no web tab")
-                    transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32004, "No active web tab."))
+                    sendMcpText(transport, McpBridgeLogic.buildJsonRpcError(id, -32004, "No active web tab."))
                     return
                 }
                 val scale = args.optDouble("scale", 0.5).let { if (it.isNaN()) 0.5f else it.toFloat().coerceIn(0.25f, 0.85f) }
                 val jpegB64 = GeckoEngine.captureViewportJpegBase64(session, scale = scale, jpegQuality = 62)
                 if (jpegB64.isNullOrBlank()) {
                     updateMcpActivityStatus(logId, McpActivityStatus.ERROR, "capture failed")
-                    transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32005, "Could not capture viewport screenshot."))
+                    sendMcpText(transport, McpBridgeLogic.buildJsonRpcError(id, -32005, "Could not capture viewport screenshot."))
                     return
                 }
                 updateMcpActivityStatus(logId, McpActivityStatus.OK, "screenshot sent")
-                transport.sendText(
+                sendMcpText(transport, 
                     McpBridgeLogic.buildJsonRpcResult(
                         id,
                         JSONObject()
@@ -4375,7 +4599,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             }
             else -> {
                 updateMcpActivityStatus(logId, McpActivityStatus.ERROR, "unknown tool")
-                transport.sendText(McpBridgeLogic.buildJsonRpcError(id, -32601, "Unsupported tool: $toolName"))
+                sendMcpText(transport, McpBridgeLogic.buildJsonRpcError(id, -32601, "Unsupported tool: $toolName"))
             }
         }
     }

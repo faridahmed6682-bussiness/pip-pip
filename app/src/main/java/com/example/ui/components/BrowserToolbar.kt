@@ -80,9 +80,11 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -141,13 +143,18 @@ fun BrowserToolbar(
     onOpenMcpBridge: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
-    var omniboxText by remember { mutableStateOf(displayUrl(tab.url)) }
+    var omniboxText by remember { mutableStateOf(TextFieldValue(displayUrl(tab.url))) }
     var isFocused by remember { mutableStateOf(false) }
     val focusManager = LocalFocusManager.current
     val tabListState = rememberLazyListState()
 
     LaunchedEffect(tab.url, isFocused) {
-        omniboxText = if (isFocused) displayFullUrl(tab.url) else displayUrl(tab.url)
+        if (!isFocused) {
+            omniboxText = TextFieldValue(displayUrl(tab.url))
+        } else {
+            val full = displayFullUrl(tab.url)
+            omniboxText = TextFieldValue(text = full, selection = TextRange(0, full.length))
+        }
     }
 
     LaunchedEffect(tab.id, tabs.size) {
@@ -321,7 +328,7 @@ fun BrowserToolbar(
                                 modifier = Modifier.weight(1f),
                                 contentAlignment = Alignment.CenterStart
                             ) {
-                                if (omniboxText.isEmpty()) {
+                                if (omniboxText.text.isEmpty()) {
                                     Text(
                                         text = stringResource(R.string.omnibox_hint),
                                         style = MaterialTheme.typography.bodyMedium,
@@ -344,7 +351,7 @@ fun BrowserToolbar(
                                     ),
                                     keyboardActions = KeyboardActions(
                                         onGo = {
-                                            onSubmitUrl(omniboxText)
+                                            onSubmitUrl(omniboxText.text)
                                             focusManager.clearFocus()
                                         }
                                     ),
@@ -352,11 +359,16 @@ fun BrowserToolbar(
                                         .fillMaxWidth()
                                         .testTag("omnibox_input")
                                         .onFocusChanged { focusState ->
+                                            val gainedFocus = focusState.isFocused && !isFocused
                                             isFocused = focusState.isFocused
-                                            omniboxText = if (focusState.isFocused) {
-                                                displayFullUrl(tab.url)
-                                            } else {
-                                                displayUrl(tab.url)
+                                            if (gainedFocus) {
+                                                val full = displayFullUrl(tab.url)
+                                                omniboxText = TextFieldValue(
+                                                    text = full,
+                                                    selection = TextRange(0, full.length)
+                                                )
+                                            } else if (!focusState.isFocused) {
+                                                omniboxText = TextFieldValue(displayUrl(tab.url))
                                             }
                                         }
                                 )
@@ -389,9 +401,9 @@ fun BrowserToolbar(
                                 }
                             }
 
-                            if (isFocused && omniboxText.isNotEmpty()) {
+                            if (isFocused && omniboxText.text.isNotEmpty()) {
                                 IconButton(
-                                    onClick = { omniboxText = "" },
+                                    onClick = { omniboxText = TextFieldValue("") },
                                     modifier = Modifier.testTag("omnibox_clear_button")
                                 ) {
                                     Icon(

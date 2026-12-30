@@ -123,24 +123,24 @@ fun PipPipMascot(
     }
     val effectiveAnim = rememberEffectiveMascotAnimationMode(animationMode)
 
-    // Only instantiate infinite ticker when motion is active.
-    val breath: Float
-    val wavePhase: Float
-    val pulsePhase: Float
-    val blinkOpen: Float
+    // Defer animation reads to the Canvas draw phase so ticks never trigger recomposition.
+    val breathState: () -> Float
+    val waveState: () -> Float
+    val pulseState: () -> Float
+    val blinkState: () -> Float
 
     if (effectiveAnim == MascotAnimationMode.OFF) {
-        breath = 0f
-        wavePhase = 0f
-        pulsePhase = 0.5f
-        blinkOpen = 1f
+        breathState = { 0f }
+        waveState = { 0f }
+        pulseState = { 0.5f }
+        blinkState = { 1f }
     } else {
         val transition = rememberInfiniteTransition(label = "pip_pip_mascot")
         val breathDuration = if (effectiveAnim == MascotAnimationMode.REDUCED) 4200 else 2400
         val waveDuration = if (effectiveAnim == MascotAnimationMode.REDUCED) 2200 else 1100
         val pulseDuration = if (effectiveAnim == MascotAnimationMode.REDUCED) 3600 else 1800
 
-        val b by transition.animateFloat(
+        val b = transition.animateFloat(
             initialValue = 0f,
             targetValue = 1f,
             animationSpec = infiniteRepeatable(
@@ -149,7 +149,7 @@ fun PipPipMascot(
             ),
             label = "breath"
         )
-        val w by transition.animateFloat(
+        val w = transition.animateFloat(
             initialValue = -1f,
             targetValue = 1f,
             animationSpec = infiniteRepeatable(
@@ -158,7 +158,7 @@ fun PipPipMascot(
             ),
             label = "wave"
         )
-        val p by transition.animateFloat(
+        val p = transition.animateFloat(
             initialValue = 0f,
             targetValue = 1f,
             animationSpec = infiniteRepeatable(
@@ -167,7 +167,7 @@ fun PipPipMascot(
             ),
             label = "pulse"
         )
-        val bl by transition.animateFloat(
+        val bl = transition.animateFloat(
             initialValue = 0f,
             targetValue = 1f,
             animationSpec = infiniteRepeatable(
@@ -177,13 +177,17 @@ fun PipPipMascot(
             label = "blink"
         )
 
-        breath = if (effectiveAnim == MascotAnimationMode.REDUCED) b * 0.45f else b
-        wavePhase = if (effectiveAnim == MascotAnimationMode.REDUCED) w * 0.35f else w
-        pulsePhase = p
-        blinkOpen = if (bl in 0.92f..0.97f && effectiveAnim == MascotAnimationMode.ON) {
-            (abs(bl - 0.945f) / 0.025f).coerceIn(0.1f, 1f)
-        } else {
-            1f
+        val reduced = effectiveAnim == MascotAnimationMode.REDUCED
+        breathState = { if (reduced) b.value * 0.45f else b.value }
+        waveState = { if (reduced) w.value * 0.35f else w.value }
+        pulseState = { p.value }
+        blinkState = {
+            val bv = bl.value
+            if (!reduced && bv in 0.92f..0.97f) {
+                (abs(bv - 0.945f) / 0.025f).coerceIn(0.1f, 1f)
+            } else {
+                1f
+            }
         }
     }
 
@@ -197,6 +201,10 @@ fun PipPipMascot(
             .size(size)
             .semantics { contentDescription = contentDescriptionText }
     ) {
+        val breath = breathState()
+        val wavePhase = waveState()
+        val pulsePhase = pulseState()
+        val blinkOpen = blinkState()
         val w = this.size.width
         val h = this.size.height
         val s = minOf(w, h)

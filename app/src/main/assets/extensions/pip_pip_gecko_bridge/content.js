@@ -168,13 +168,20 @@
     while (capturedToasts.length > 8) capturedToasts.shift();
   }
 
-  function installToastObserver() {
-    if (window.__pipPipToastObserverInstalled) return;
-    window.__pipPipToastObserverInstalled = true;
+  let toastObserver = null;
+  function setToastObserverActive(active) {
+    if (!active) {
+      if (toastObserver) {
+        try { toastObserver.disconnect(); } catch (_) {}
+        toastObserver = null;
+      }
+      return;
+    }
+    if (toastObserver) return;
     const TOAST_SEL =
       '[role="alert"], [role="status"], [aria-live="assertive"], [aria-live="polite"], .Toastify__toast, .toast, .snackbar, .swal2-html-container, .swal2-title, .ant-message-notice-content, .MuiSnackbarContent-message';
     try {
-      const obs = new MutationObserver((mutations) => {
+      toastObserver = new MutationObserver((mutations) => {
         for (const m of mutations) {
           for (const node of m.addedNodes || []) {
             if (!node || node.nodeType !== 1) continue;
@@ -199,10 +206,11 @@
         }
       });
       const target = document.documentElement || document.body;
-      if (target) obs.observe(target, { childList: true, subtree: true, characterData: true });
-    } catch (_) {}
+      if (target) toastObserver.observe(target, { childList: true, subtree: true, characterData: true });
+    } catch (_) {
+      toastObserver = null;
+    }
   }
-  installToastObserver();
 
   function captureFormErrorsAndToasts(consumeRecentToasts) {
     const errors = [];
@@ -1030,6 +1038,9 @@
   function handleLocalCommand(msg) {
     const cmd = msg.cmd;
     switch (cmd) {
+      case "set_observer_active":
+        setToastObserverActive(Boolean(msg.active));
+        return { ok: true, active: Boolean(toastObserver) };
       case "snapshot":
         return takeSnapshotLocal(Number(msg.snapshotId || Date.now()));
       case "fingerprint":

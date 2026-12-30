@@ -177,4 +177,40 @@ class BrowserCompatPolicyTest {
             BrowserCompatPolicy.selectTabsToHibernate(all, "active", trimLevel = 0, sessionTabIds = sessions)
         )
     }
+
+    @Test
+    fun selectWarmTabsToHibernate_capsWarmBackgroundSessions() {
+        val active = BrowserTab(id = "active", url = "https://example.com/a", lastActiveAt = 9000L)
+        val oldest = BrowserTab(id = "t1", url = "https://example.com/1", lastActiveAt = 1000L)
+        val middle = BrowserTab(id = "t2", url = "https://example.com/2", lastActiveAt = 2000L)
+        val newer = BrowserTab(id = "t3", url = "https://example.com/3", lastActiveAt = 3000L)
+        val newest = BrowserTab(id = "t4", url = "https://example.com/4", lastActiveAt = 4000L)
+        val loading = BrowserTab(id = "loading", url = "https://example.com/load", isLoading = true, lastActiveAt = 100L)
+        val internal = BrowserTab(id = "internal", url = InternalUrls.NEW_TAB, lastActiveAt = 50L)
+
+        val tabs = listOf(active, oldest, middle, newer, newest, loading, internal)
+        val sessions = setOf("active", "t1", "t2", "t3", "t4", "loading", "internal")
+
+        // Default cap = 2 warm background sessions -> hibernates oldest 2 (t1, t2)
+        assertEquals(
+            listOf("t1", "t2"),
+            BrowserCompatPolicy.selectWarmTabsToHibernate(
+                tabs = tabs,
+                activeTabId = "active",
+                sessionTabIds = sessions
+            )
+        )
+
+        // Protected tab is excluded from candidates [t2, t3, t4] -> cap 2 hibernates only t2
+        assertEquals(
+            listOf("t2"),
+            BrowserCompatPolicy.selectWarmTabsToHibernate(
+                tabs = tabs,
+                activeTabId = "active",
+                sessionTabIds = sessions,
+                maxWarmBackgroundTabs = 2,
+                protectedTabIds = setOf("t1")
+            )
+        )
+    }
 }

@@ -51,6 +51,8 @@ MAX_PROMPT_BODY_BYTES = 16 * 1024
 MAX_PROMPT_CHARS = 2000
 MAX_PROMPT_QUEUE = 20
 PING_TIMEOUT_SECONDS = 15.0
+STALE_CONNECTION_SECONDS = 60.0
+WATCHDOG_INTERVAL_SECONDS = 15.0
 ALLOWED_KEYS = {"Enter", "Escape", "Tab", "Backspace", "ArrowDown", "ArrowUp"}
 ALLOWED_KEYS_MAP = {k.lower(): k for k in ALLOWED_KEYS}
 ALLOWED_SCROLL_DIRS = {"down", "up", "top", "bottom"}
@@ -208,7 +210,54 @@ class AndroidBridgeHub:
                 self._conn = None
                 self._last_seen_at = 0.0
 
-    async def handle_text_message(self, raw: str) -> None:
+    async def _send_to_adapter(self, adapter: _AsyncSendAdapter, method: str, params: dict[str, Any]) -> bool:
+        payload = {"jsonrpc": "2.0", "method": method, "params": params}
+        try:
+            await adapter.send(json.dumps(payload, separators=(",", ":")))
+            return True
+        except Exception as exc:
+            logger.warning("Could not deliver %s to %s (%s); clearing dead socket", method, adapter.label, exc)
+            await self.unregister_connection(adapter)
+            return False
+
+    async def check_stale_connection(self, max_idle_seconds: float = STALE_CONNECTION_SECONDS) -> bool:
+        stale: _AsyncSendAdapter | None = None
+        age = 0.0
+        async with self._lock:
+            if self._conn is not None and self._last_seen_at > 0:
+                age = max(0.0, time.time() - self._last_seen_at)
+                if age > max_idle_seconds:
+                    stale = self._conn
+        if stale is not None:
+            logger.warning(
+                "Closing stale Pip Pip Android connection (%s, idle=%.1fs > %.1fs)",
+                stale.label,
+                age,
+                max_idle_seconds,
+            )
+            await self.unregister_connection(stale)
+            try:
+                await stale.close(1001, "Heartbeat timeout")
+            except Exception:
+                pass
+            return True
+        return False
+
+    async def run_stale_watchdog(
+        self,
+        max_idle_seconds: float = STALE_CONNECTION_SECONDS,
+        interval_seconds: float = WATCHDOG_INTERVAL_SECONDS,
+    ) -> None:
+        while True:
+            await asyncio.sleep(interval_seconds)
+            try:
+                await self.check_stale_connection(max_idle_seconds=max_idle_seconds)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Stale watchdog check error: %s", exc)
+
+    async def handle_text_message(self, adapter: _AsyncSendAdapter, raw: str) -> None:
         if len(raw.encode("utf-8")) > MAX_PAYLOAD_BYTES:
             logger.warning("Dropping oversized frame from Android client")
             return
@@ -221,7 +270,9 @@ class AndroidBridgeHub:
         if not isinstance(msg, dict):
             return
 
-        self._last_seen_at = time.time()
+        async with self._lock:
+            if self._conn is adapter:
+                self._last_seen_at = time.time()
         method = msg.get("method")
 
         if method == "bridge/hello":
@@ -246,7 +297,7 @@ class AndroidBridgeHub:
             ts_val = params.get("ts") if isinstance(params, dict) else None
             if isinstance(ts_val, (int, float)) and not isinstance(ts_val, bool):
                 pong_params["ts"] = ts_val
-            await self.notify_android("bridge/pong", pong_params)
+            await self._send_to_adapter(adapter, "bridge/pong", pong_params)
             return
 
         if method == "bridge/pong":
@@ -260,9 +311,17 @@ class AndroidBridgeHub:
         except (TypeError, ValueError):
             return
 
-        entry = self._pending.pop(key, None)
+        entry = self._pending.get(key)
         if entry is not None:
-            fut, _ = entry
+            fut, owner = entry
+            if owner is not adapter:
+                logger.warning(
+                    "Ignoring tool response id=%s from non-owner connection (%s)",
+                    key,
+                    adapter.label,
+                )
+                return
+            self._pending.pop(key, None)
             if not fut.done():
                 fut.set_result(msg)
 
@@ -278,7 +337,7 @@ class AndroidBridgeHub:
         try:
             async for raw in conn:
                 if isinstance(raw, str):
-                    await self.handle_text_message(raw)
+                    await self.handle_text_message(adapter, raw)
         except websockets.ConnectionClosed as exc:
             logger.info("Pip Pip Android disconnected (code=%s)", exc.code)
         finally:
@@ -319,7 +378,7 @@ class AndroidBridgeHub:
                 if etype == "websocket.receive":
                     text = event.get("text")
                     if isinstance(text, str):
-                        await self.handle_text_message(text)
+                        await self.handle_text_message(adapter, text)
         except Exception as exc:
             logger.info("Android WebSocket closed: %s", exc)
         finally:
@@ -884,11 +943,19 @@ async def run_all() -> None:
             host=host,
             port=port,
             ws_max_size=MAX_PAYLOAD_BYTES,
-            ws_ping_interval=20.0,
-            ws_ping_timeout=35.0,
+            ws_ping_interval=None,
+            ws_ping_timeout=None,
             log_level=os.getenv("LOG_LEVEL", "info").lower(),
         )
-        await uvicorn.Server(config).serve()
+        watchdog_task = asyncio.create_task(hub.run_stale_watchdog())
+        try:
+            await uvicorn.Server(config).serve()
+        finally:
+            watchdog_task.cancel()
+            try:
+                await watchdog_task
+            except asyncio.CancelledError:
+                pass
         return
 
     # Dual-port mode (local dev / VPS behind Caddy or Nginx)
@@ -905,38 +972,46 @@ async def run_all() -> None:
     hub = AndroidBridgeHub(expected_token=token, expected_path=ws_path, timeout_seconds=timeout_s)
     mcp = build_mcp_server(hub, host=mcp_host, port=mcp_port)
 
-    async with serve(
-        hub.handle_websockets_conn,
-        ws_host,
-        ws_port,
-        process_request=hub.process_request,
-        max_size=MAX_PAYLOAD_BYTES,
-        ping_interval=20,
-        ping_timeout=35,
-    ):
-        logger.info("Android WebSocket bridge listening on ws://%s:%d%s", ws_host, ws_port, ws_path)
-        if transport == "stdio":
-            await mcp.run_stdio_async()
-        elif transport in {"streamable-http", "sse"}:
-            if mcp_auth:
-                import uvicorn
+    watchdog_task = asyncio.create_task(hub.run_stale_watchdog())
+    try:
+        async with serve(
+            hub.handle_websockets_conn,
+            ws_host,
+            ws_port,
+            process_request=hub.process_request,
+            max_size=MAX_PAYLOAD_BYTES,
+            ping_interval=None,
+            ping_timeout=None,
+        ):
+            logger.info("Android WebSocket bridge listening on ws://%s:%d%s", ws_host, ws_port, ws_path)
+            if transport == "stdio":
+                await mcp.run_stdio_async()
+            elif transport in {"streamable-http", "sse"}:
+                if mcp_auth:
+                    import uvicorn
 
-                app = mcp.streamable_http_app() if transport == "streamable-http" else mcp.sse_app()
-                wrapped = _wrap_with_bearer_auth(app, mcp_auth)
-                config = uvicorn.Config(
-                    wrapped,
-                    host=mcp_host,
-                    port=mcp_port,
-                    log_level=os.getenv("LOG_LEVEL", "info").lower(),
-                )
-                logger.info("FastMCP (%s) protected with MCP_AUTH_TOKEN", transport)
-                await uvicorn.Server(config).serve()
-            elif transport == "streamable-http":
-                await mcp.run_streamable_http_async()
+                    app = mcp.streamable_http_app() if transport == "streamable-http" else mcp.sse_app()
+                    wrapped = _wrap_with_bearer_auth(app, mcp_auth)
+                    config = uvicorn.Config(
+                        wrapped,
+                        host=mcp_host,
+                        port=mcp_port,
+                        log_level=os.getenv("LOG_LEVEL", "info").lower(),
+                    )
+                    logger.info("FastMCP (%s) protected with MCP_AUTH_TOKEN", transport)
+                    await uvicorn.Server(config).serve()
+                elif transport == "streamable-http":
+                    await mcp.run_streamable_http_async()
+                else:
+                    await mcp.run_sse_async()
             else:
-                await mcp.run_sse_async()
-        else:
-            raise ValueError(f"Unsupported MCP_TRANSPORT: {transport}")
+                raise ValueError(f"Unsupported MCP_TRANSPORT: {transport}")
+    finally:
+        watchdog_task.cancel()
+        try:
+            await watchdog_task
+        except asyncio.CancelledError:
+            pass
 
 
 if __name__ == "__main__":

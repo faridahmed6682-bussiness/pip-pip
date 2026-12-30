@@ -250,7 +250,7 @@ fun GeckoBrowserHost(
         }
     }
 
-    fun attachDelegates(context: Context, session: GeckoSession, isNew: Boolean) {
+    fun attachDelegates(context: Context, session: GeckoSession) {
         session.progressDelegate = object : GeckoSession.ProgressDelegate {
             override fun onPageStart(session: GeckoSession, url: String) {
                 pageErrorMessage = null
@@ -314,6 +314,7 @@ fun GeckoBrowserHost(
                 hasUserGesture: Boolean
             ) {
                 if (!url.isNullOrBlank() && !InternalUrls.isInternal(url) && url != "about:blank") {
+                    GeckoEngine.markUrlRequested(session, url)
                     GeckoEngine.applySiteTrackingProtection(
                         session = session,
                         url = url,
@@ -433,10 +434,11 @@ fun GeckoBrowserHost(
                     isIncognito = latestTab.value.isIncognito,
                     isDesktopSite = latestTab.value.isDesktopSite
                 )
-                attachDelegates(context, fresh, isNew = true)
+                attachDelegates(context, fresh)
                 onReplaceSession(tab.id, fresh)
                 val targetUrl = latestTab.value.url
                 if (!InternalUrls.isInternal(targetUrl)) {
+                    GeckoEngine.markUrlRequested(fresh, targetUrl)
                     fresh.loadUri(targetUrl)
                 }
             }
@@ -687,14 +689,7 @@ fun GeckoBrowserHost(
             }
         }
 
-        if (isNew && !InternalUrls.isInternal(tab.url)) {
-            if (savedSessionState != null) {
-                runCatching { session.restoreState(savedSessionState) }
-                    .onFailure { session.loadUri(tab.url) }
-            } else {
-                session.loadUri(tab.url)
-            }
-        }
+        // Delegate attachment is pure; loadUri/restoreState runs strictly after setSession + setActive(true).
     }
 
     Box(modifier = modifier.fillMaxSize()) {
@@ -707,6 +702,7 @@ fun GeckoBrowserHost(
                 attachedContext = context
                 GeckoView(context).apply {
                     runCatching { setViewBackend(targetBackend) }
+                    val isNew = existingSession == null
                     val session = existingSession ?: GeckoEngine.createSession(
                         context = context,
                         settings = latestSettings.value,
@@ -717,12 +713,26 @@ fun GeckoBrowserHost(
                     }
                     attachDelegates(
                         context = context,
-                        session = session,
-                        isNew = existingSession == null
+                        session = session
                     )
-                    runCatching { session.setActive(true) }
                     setSession(session)
+                    runCatching { session.setActive(true) }
                     GeckoEngine.registerView(session, this)
+                    val targetUrl = latestTab.value.url
+                    if (!InternalUrls.isInternal(targetUrl) && targetUrl != "about:blank") {
+                        if (isNew && savedSessionState != null && !GeckoEngine.wasUrlRequested(session, targetUrl)) {
+                            runCatching {
+                                session.restoreState(savedSessionState)
+                                GeckoEngine.markUrlRequested(session, targetUrl)
+                            }.onFailure {
+                                GeckoEngine.markUrlRequested(session, targetUrl)
+                                session.loadUri(targetUrl)
+                            }
+                        } else if (!GeckoEngine.wasUrlRequested(session, targetUrl)) {
+                            GeckoEngine.markUrlRequested(session, targetUrl)
+                            runCatching { session.loadUri(targetUrl) }
+                        }
+                    }
                 }
             },
             update = { geckoView ->
@@ -734,17 +744,29 @@ fun GeckoBrowserHost(
                 val needsRecover = lastRecoveryKey[0] != renderRecoveryKey
                 if (targetSession != null && (geckoView.session !== targetSession || needsRecover)) {
                     lastRecoveryKey[0] = renderRecoveryKey
-                    attachDelegates(geckoView.context, targetSession, isNew = false)
+                    attachDelegates(geckoView.context, targetSession)
                     runCatching {
                         geckoView.releaseSession()
-                        targetSession.setActive(true)
                         geckoView.setSession(targetSession)
+                        targetSession.setActive(true)
                         geckoView.requestLayout()
                         geckoView.invalidate()
                     }
                     GeckoEngine.registerView(targetSession, geckoView)
                 } else if (targetSession != null) {
                     GeckoEngine.registerView(targetSession, geckoView)
+                }
+                val desiredUrl = latestTab.value.url
+                if (targetSession != null &&
+                    !InternalUrls.isInternal(desiredUrl) &&
+                    desiredUrl != "about:blank" &&
+                    !GeckoEngine.wasUrlRequested(targetSession, desiredUrl)
+                ) {
+                    GeckoEngine.markUrlRequested(targetSession, desiredUrl)
+                    runCatching {
+                        targetSession.setActive(true)
+                        targetSession.loadUri(desiredUrl)
+                    }
                 }
             },
             onRelease = { geckoView ->

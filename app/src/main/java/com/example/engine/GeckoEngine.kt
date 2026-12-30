@@ -53,8 +53,35 @@ object GeckoEngine {
 
     private val sessionPorts = ConcurrentHashMap<GeckoSession, WebExtension.Port>()
     private val sessionViews = ConcurrentHashMap<GeckoSession, WeakReference<GeckoView>>()
+    private val sessionRequestedUrls = ConcurrentHashMap<GeckoSession, String>()
     private val pendingRequests = ConcurrentHashMap<String, CompletableDeferred<JSONObject>>()
     private val pendingSessionAttachments = ConcurrentHashMap.newKeySet<GeckoSession>()
+
+    @Volatile
+    private var bridgeObserverActive: Boolean = false
+
+    fun markUrlRequested(session: GeckoSession, url: String) {
+        if (url.isNotBlank()) sessionRequestedUrls[session] = url
+    }
+
+    fun wasUrlRequested(session: GeckoSession, url: String): Boolean {
+        return sessionRequestedUrls[session] == url
+    }
+
+    fun preWarmRuntime(context: Context, initialSettings: BrowserSettings) {
+        if (runtime != null) return
+        runCatching { getOrCreateRuntime(context, initialSettings) }
+            .onFailure { Log.w(TAG, "Idle GeckoRuntime pre-warm skipped", it) }
+    }
+
+    fun setBridgeObserverActive(active: Boolean) {
+        if (bridgeObserverActive == active) return
+        bridgeObserverActive = active
+        val msg = JSONObject().put("cmd", "set_observer_active").put("active", active)
+        sessionPorts.values.forEach { port ->
+            runCatching { port.postMessage(msg) }
+        }
+    }
 
     fun getOrCreateRuntime(context: Context, initialSettings: BrowserSettings): GeckoRuntime {
         runtime?.let { return it }
@@ -315,6 +342,7 @@ object GeckoEngine {
     fun detachSession(session: GeckoSession) {
         pendingSessionAttachments.remove(session)
         sessionViews.remove(session)
+        sessionRequestedUrls.remove(session)
         sessionPorts.remove(session)?.disconnect()
         runCatching { session.close() }
     }
@@ -427,6 +455,11 @@ object GeckoEngine {
                                 sessionPorts.remove(session, port)
                             }
                         })
+                        if (bridgeObserverActive) {
+                            runCatching {
+                                port.postMessage(JSONObject().put("cmd", "set_observer_active").put("active", true))
+                            }
+                        }
                     }
 
                     override fun onMessage(

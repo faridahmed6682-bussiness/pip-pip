@@ -68,7 +68,6 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import android.os.Build
-import androidx.compose.ui.draw.blur
 import com.example.data.ThemeMode
 import com.example.ui.components.AgentPanelOverlay
 import com.example.ui.components.BrowserToolbar
@@ -320,8 +319,7 @@ private fun MunsiBrowserApp(
         fun checkIsOnline(): Boolean {
             val net = cm.activeNetwork ?: return false
             val caps = cm.getNetworkCapabilities(net) ?: return false
-            return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
         }
 
         viewModel.setConnectivityStatus(offline = !checkIsOnline())
@@ -340,10 +338,9 @@ private fun MunsiBrowserApp(
             }
 
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-                val validated = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                    networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                val hasInternet = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 (context as? Activity)?.runOnUiThread {
-                    viewModel.setConnectivityStatus(offline = !validated)
+                    viewModel.setConnectivityStatus(offline = !hasInternet)
                 }
             }
         }
@@ -637,15 +634,7 @@ private fun MunsiBrowserApp(
                 }
 
                 Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .let { mod ->
-                            if (state.showMenu && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                                mod.blur(12.dp)
-                            } else {
-                                mod
-                            }
-                        }
+                    modifier = Modifier.fillMaxSize()
                 ) {
                     if (!state.settings.bottomToolbar && !isFullScreenVideo) {
                         toolbarContent()
@@ -713,14 +702,17 @@ private fun MunsiBrowserApp(
                                 onEndProcess = viewModel::endTask
                             )
 
-                            InternalUrls.DEVTOOLS -> DevToolsScreen(
-                                inspectedDom = state.inspectedDom,
-                                inspectedStorage = state.inspectedStorage,
-                                consoleLogs = state.consoleLogs,
-                                networkLogs = state.networkLogs,
-                                onRefreshSnapshot = viewModel::refreshDevToolsSnapshot,
-                                onRunJs = viewModel::runConsoleJs
-                            )
+                            InternalUrls.DEVTOOLS -> {
+                                val networkLogs by viewModel.networkLogs.collectAsStateWithLifecycle()
+                                DevToolsScreen(
+                                    inspectedDom = state.inspectedDom,
+                                    inspectedStorage = state.inspectedStorage,
+                                    consoleLogs = state.consoleLogs,
+                                    networkLogs = networkLogs,
+                                    onRefreshSnapshot = viewModel::refreshDevToolsSnapshot,
+                                    onRunJs = viewModel::runConsoleJs
+                                )
+                            }
 
                             InternalUrls.FLAGS -> FlagsScreen(
                                 flags = state.flags,

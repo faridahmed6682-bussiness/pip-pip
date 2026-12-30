@@ -280,6 +280,36 @@ object BrowserCompatPolicy {
         return candidates.take(excessCount).map { it.id }
     }
 
+    /**
+     * Enforces a steady-state warm background session cap (default 2) on tab switches
+     * so low-RAM devices (e.g., 4 GB) avoid holding too many live Gecko renderers.
+     */
+    fun selectWarmTabsToHibernate(
+        tabs: List<BrowserTab>,
+        activeTabId: String,
+        sessionTabIds: Set<String>,
+        maxWarmBackgroundTabs: Int = DEFAULT_MAX_WARM_BG_SESSIONS,
+        protectedTabIds: Set<String> = emptySet()
+    ): List<String> {
+        val cap = maxWarmBackgroundTabs.coerceAtLeast(0)
+        val candidates = tabs
+            .filter { tab ->
+                tab.id != activeTabId &&
+                    tab.id in sessionTabIds &&
+                    tab.id !in protectedTabIds &&
+                    !tab.isHibernated &&
+                    !tab.isLoading &&
+                    !InternalUrls.isInternal(tab.url) &&
+                    tab.url != "about:blank"
+            }
+            .sortedBy { it.lastActiveAt }
+
+        val excessCount = (candidates.size - cap).coerceAtLeast(0)
+        return candidates.take(excessCount).map { it.id }
+    }
+
+    const val DEFAULT_MAX_WARM_BG_SESSIONS = 2
+
     const val GECKO_ALLOW_ALL = 0
     const val GECKO_HTTPS_ONLY = 2
     const val GECKO_TRR_MODE_OFF = 0
