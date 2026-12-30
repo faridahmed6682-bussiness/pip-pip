@@ -572,6 +572,7 @@ private fun MunsiBrowserApp(
                                 onSetAlwaysAskWrite = viewModel::setMcpAlwaysAskWrite,
                                 onSetVaultMasking = viewModel::setMcpVaultMasking,
                                 onSetAllowBackground = viewModel::setMcpAllowBackground,
+                                onSetAutoWakeOnLaunch = viewModel::setMcpAutoWakeOnLaunch,
                                 onClearLog = viewModel::clearMcpActivityLog,
                                 onAddBlockedDomain = viewModel::addAgentBlockedDomain,
                                 onRemoveBlockedDomain = viewModel::removeAgentBlockedDomain,

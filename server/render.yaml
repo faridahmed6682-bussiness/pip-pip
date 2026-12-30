@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: pip-pip-mcp-bridge
+    runtime: docker
+    rootDir: server
+    plan: free
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: SINGLE_PORT
+        value: "true"
+      - key: BRIDGE_WS_PATH
+        value: /ws
+      - key: MCP_TRANSPORT
+        value: streamable-http
+      - key: PIP_PIP_BRIDGE_TOKEN
+        sync: false
+      - key: MCP_AUTH_TOKEN
+        sync: false

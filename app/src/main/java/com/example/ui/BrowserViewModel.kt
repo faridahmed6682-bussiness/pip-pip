@@ -241,6 +241,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     initialized = true
                 )
             }
+            if (mcpConfig.autoWakeOnLaunch && mcpConfig.endpointUrl.isNotBlank()) {
+                wakeMcpServerAndConnect(mcpConfig.endpointUrl)
+            }
         }
     }
 
@@ -3000,8 +3003,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private var mcpTransport: McpWebSocketTransport? = null
     private var pendingMcpDecision: CompletableDeferred<Boolean>? = null
     private var mcpReconnectJob: Job? = null
+    private var mcpWakeJob: Job? = null
     private var mcpReconnectAttempt: Int = 0
     private var mcpManualDisconnect: Boolean = true
+    private var mcpUserStoppedThisSession: Boolean = false
     private var mcpAutoPausedByBackground: Boolean = false
 
     private fun updateMcpConfig(transform: (McpBridgeConfig) -> McpBridgeConfig) {
@@ -3017,6 +3022,69 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun setMcpAlwaysAskWrite(enabled: Boolean) = updateMcpConfig { it.copy(alwaysAskWriteActions = enabled) }
     fun setMcpVaultMasking(enabled: Boolean) = updateMcpConfig { it.copy(vaultMaskingEnabled = enabled) }
     fun setMcpAllowBackground(enabled: Boolean) = updateMcpConfig { it.copy(allowBackgroundBridge = enabled) }
+    fun setMcpAutoWakeOnLaunch(enabled: Boolean) = updateMcpConfig { it.copy(autoWakeOnLaunch = enabled) }
+
+    /**
+     * Wakes a sleeping Render free-tier bridge via an unauthenticated GET /health ping,
+     * then automatically establishes the authenticated wss:// WebSocket bridge once awake.
+     */
+    fun wakeMcpServerAndConnect(
+        rawEndpoint: String = _uiState.value.mcpBridge.config.endpointUrl,
+        resetAttempt: Boolean = true
+    ) {
+        val trimmed = rawEndpoint.trim()
+        val healthUrl = McpBridgeLogic.buildHealthCheckUrl(trimmed) ?: return
+        val status = _uiState.value.mcpBridge.status
+        if (status == McpConnectionStatus.ONLINE || status == McpConnectionStatus.CONNECTING) return
+        if (mcpWakeJob?.isActive == true) return
+
+        mcpManualDisconnect = false
+        mcpUserStoppedThisSession = false
+        if (resetAttempt) mcpReconnectAttempt = 0
+        mcpWakeJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    mcpBridge = it.mcpBridge.copy(
+                        status = McpConnectionStatus.CONNECTING,
+                        statusDetail = "Waking server (Render cold start)…"
+                    )
+                )
+            }
+            val awake = withContext(Dispatchers.IO) {
+                runCatching {
+                    val conn = (java.net.URL(healthUrl).openConnection() as java.net.HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        instanceFollowRedirects = false
+                        connectTimeout = 10_000
+                        readTimeout = 50_000
+                        setRequestProperty("Accept", "application/json")
+                        setRequestProperty("Cache-Control", "no-cache")
+                    }
+                    try {
+                        val code = conn.responseCode
+                        code in 200..299
+                    } finally {
+                        conn.disconnect()
+                    }
+                }.getOrDefault(false)
+            }
+            // Clear handle before calling connectMcpBridge so it never cancels itself.
+            mcpWakeJob = null
+            if (mcpUserStoppedThisSession || mcpManualDisconnect) return@launch
+            if (awake) {
+                connectMcpBridge(trimmed, isAutoReconnect = true, cancelWakeJob = false)
+            } else {
+                _uiState.update {
+                    it.copy(
+                        mcpBridge = it.mcpBridge.copy(
+                            status = McpConnectionStatus.OFFLINE,
+                            statusDetail = "Server sleeping or unreachable — tap Connect to retry."
+                        )
+                    )
+                }
+            }
+        }
+    }
 
     fun setMcpShowLiveOverlay(show: Boolean) {
         _uiState.update { it.copy(mcpBridge = it.mcpBridge.copy(showLiveOverlay = show)) }
@@ -3039,7 +3107,24 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     private fun scheduleMcpReconnect(reason: String) {
         if (mcpManualDisconnect) return
-        val endpoint = _uiState.value.mcpBridge.config.endpointUrl
+        val isAuthRejected = reason.contains(" 401") || reason.contains(" 403") || reason.contains("4401")
+        if (isAuthRejected) {
+            mcpManualDisconnect = true
+            mcpUserStoppedThisSession = true
+            mcpReconnectJob?.cancel()
+            mcpReconnectJob = null
+            _uiState.update {
+                it.copy(
+                    mcpBridge = it.mcpBridge.copy(
+                        status = McpConnectionStatus.ERROR,
+                        statusDetail = "Token rejected (401/403). Check PIP_PIP_BRIDGE_TOKEN on server."
+                    )
+                )
+            }
+            return
+        }
+        val bridgeConfig = _uiState.value.mcpBridge.config
+        val endpoint = bridgeConfig.endpointUrl
         if (endpoint.isBlank()) return
         val delayMs = McpBridgeLogic.nextReconnectDelayMs(mcpReconnectAttempt)
         mcpReconnectAttempt = (mcpReconnectAttempt + 1).coerceAtMost(5)
@@ -3055,14 +3140,19 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             }
             delay(delayMs)
             if (!mcpManualDisconnect) {
-                connectMcpBridge(endpoint, isAutoReconnect = true)
+                if (bridgeConfig.autoWakeOnLaunch && McpBridgeLogic.buildHealthCheckUrl(endpoint) != null) {
+                    wakeMcpServerAndConnect(endpoint, resetAttempt = false)
+                } else {
+                    connectMcpBridge(endpoint, isAutoReconnect = true)
+                }
             }
         }
     }
 
     fun connectMcpBridge(
         rawEndpoint: String = _uiState.value.mcpBridge.config.endpointUrl,
-        isAutoReconnect: Boolean = false
+        isAutoReconnect: Boolean = false,
+        cancelWakeJob: Boolean = true
     ) {
         val parsed = McpBridgeLogic.normalizeAndValidateEndpoint(rawEndpoint)
         if (parsed.isFailure) {
@@ -3081,6 +3171,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
         val endpoint = parsed.getOrThrow()
         mcpManualDisconnect = false
+        mcpUserStoppedThisSession = false
+        if (cancelWakeJob) {
+            mcpWakeJob?.cancel()
+            mcpWakeJob = null
+        }
         mcpReconnectJob?.cancel()
         if (!isAutoReconnect) {
             mcpReconnectAttempt = 0
@@ -3178,7 +3273,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun disconnectMcpBridge(reason: String = "Disconnected by user") {
         mcpManualDisconnect = true
+        mcpUserStoppedThisSession = true
         mcpReconnectAttempt = 0
+        mcpWakeJob?.cancel()
+        mcpWakeJob = null
         mcpReconnectJob?.cancel()
         mcpReconnectJob = null
         mcpAutoPausedByBackground = false
@@ -3288,6 +3386,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     )
                 )
             }
+        } else if (!inBackground &&
+            bridge.config.autoWakeOnLaunch &&
+            bridge.config.endpointUrl.isNotBlank() &&
+            (bridge.status == McpConnectionStatus.OFFLINE || bridge.status == McpConnectionStatus.ERROR) &&
+            !mcpUserStoppedThisSession
+        ) {
+            wakeMcpServerAndConnect(bridge.config.endpointUrl)
         }
     }
 
@@ -3687,6 +3792,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         mcpManualDisconnect = true
+        mcpUserStoppedThisSession = true
+        mcpWakeJob?.cancel()
+        mcpWakeJob = null
         mcpReconnectJob?.cancel()
         mcpReconnectJob = null
         pendingMcpDecision?.complete(false)

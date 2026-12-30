@@ -118,4 +118,27 @@ class McpBridgeLogicTest {
         assertTrue(snippet.contains("<PASTE_COPIED_TOKEN_HERE>"))
         assertFalse(snippet.contains("pip_"))
     }
+
+    @Test
+    fun buildHealthCheckUrl_mapsRenderEndpointsAndStripsSecrets() {
+        assertEquals(
+            "https://my-app.onrender.com/health",
+            McpBridgeLogic.buildHealthCheckUrl("wss://my-app.onrender.com/ws")
+        )
+        assertEquals(
+            "https://my-app.onrender.com/health",
+            McpBridgeLogic.buildHealthCheckUrl("https://user:secret@my-app.onrender.com/ws?foo=bar")
+        )
+        assertEquals(
+            "https://my-app.onrender.com:8443/health",
+            McpBridgeLogic.buildHealthCheckUrl("wss://my-app.onrender.com:8443/ws")
+        )
+        assertEquals(
+            "http://192.168.1.42:8765/health",
+            McpBridgeLogic.buildHealthCheckUrl("ws://192.168.1.42:8765/ws")
+        )
+        assertEquals(null, McpBridgeLogic.buildHealthCheckUrl("ws://public.example.com/ws"))
+        assertEquals(null, McpBridgeLogic.buildHealthCheckUrl(""))
+        assertEquals(null, McpBridgeLogic.buildHealthCheckUrl("javascript:alert(1)"))
+    }
 }

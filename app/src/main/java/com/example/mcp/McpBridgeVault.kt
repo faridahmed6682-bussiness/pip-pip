@@ -29,6 +29,7 @@ object McpBridgeVault {
     private const val K_ASK_WRITE = "always_ask_write"
     private const val K_VAULT_MASK = "vault_masking"
     private const val K_ALLOW_BG = "allow_background"
+    private const val K_AUTO_WAKE = "auto_wake_on_launch"
 
     fun load(context: Context): McpBridgeConfig {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -43,7 +44,8 @@ object McpBridgeVault {
             autoAllowReadTools = prefs.getBoolean(K_AUTO_READ, true),
             alwaysAskWriteActions = prefs.getBoolean(K_ASK_WRITE, true),
             vaultMaskingEnabled = prefs.getBoolean(K_VAULT_MASK, true),
-            allowBackgroundBridge = prefs.getBoolean(K_ALLOW_BG, false)
+            allowBackgroundBridge = prefs.getBoolean(K_ALLOW_BG, false),
+            autoWakeOnLaunch = prefs.getBoolean(K_AUTO_WAKE, true)
         )
     }
 
@@ -56,6 +58,7 @@ object McpBridgeVault {
             .putBoolean(K_ASK_WRITE, config.alwaysAskWriteActions)
             .putBoolean(K_VAULT_MASK, config.vaultMaskingEnabled)
             .putBoolean(K_ALLOW_BG, config.allowBackgroundBridge)
+            .putBoolean(K_AUTO_WAKE, config.autoWakeOnLaunch)
             .apply()
     }
 

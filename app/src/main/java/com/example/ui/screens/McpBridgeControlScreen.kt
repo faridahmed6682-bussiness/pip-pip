@@ -90,6 +90,7 @@ fun McpBridgeControlScreen(
     onSetAlwaysAskWrite: (Boolean) -> Unit,
     onSetVaultMasking: (Boolean) -> Unit,
     onSetAllowBackground: (Boolean) -> Unit,
+    onSetAutoWakeOnLaunch: (Boolean) -> Unit = {},
     onClearLog: () -> Unit,
     onAddBlockedDomain: (String) -> Unit,
     onRemoveBlockedDomain: (String) -> Unit,
@@ -205,7 +206,7 @@ fun McpBridgeControlScreen(
                             value = endpointDraft,
                             onValueChange = { endpointDraft = it },
                             label = { Text(stringResource(R.string.mcp_endpoint_label)) },
-                            placeholder = { Text("https://bridge.mydomain.com/mcp") },
+                            placeholder = { Text("https://your-app.onrender.com/ws") },
                             leadingIcon = {
                                 Icon(
                                     imageVector = Icons.Default.Link,
@@ -323,10 +324,11 @@ fun McpBridgeControlScreen(
                                         bridgeState.status == McpConnectionStatus.PAUSED
                                     ) {
                                         onTogglePause()
-                                    } else {
+                                    } else if (bridgeState.status != McpConnectionStatus.CONNECTING) {
                                         onConnect(endpointDraft)
                                     }
                                 },
+                                enabled = bridgeState.status != McpConnectionStatus.CONNECTING,
                                 shape = RoundedCornerShape(12.dp),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = if (bridgeState.status == McpConnectionStatus.ONLINE) {
@@ -340,14 +342,30 @@ fun McpBridgeControlScreen(
                                     .weight(1f)
                                     .testTag("mcp_connect_button")
                             ) {
-                                if (bridgeState.status == McpConnectionStatus.ONLINE) {
-                                    Icon(Icons.Default.PauseCircle, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Pause", maxLines = 1)
-                                } else if (bridgeState.status == McpConnectionStatus.PAUSED) {
-                                    Text("Resume", maxLines = 1)
-                                } else {
-                                    Text(stringResource(R.string.mcp_connect), maxLines = 1)
+                                when (bridgeState.status) {
+                                    McpConnectionStatus.ONLINE -> {
+                                        Icon(Icons.Default.PauseCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Pause", maxLines = 1)
+                                    }
+                                    McpConnectionStatus.PAUSED -> {
+                                        Text("Resume", maxLines = 1)
+                                    }
+                                    McpConnectionStatus.CONNECTING -> {
+                                        CircularProgressIndicator(
+                                            strokeWidth = 2.dp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = if (bridgeState.statusDetail.startsWith("Waking")) "Waking…" else "Connecting…",
+                                            maxLines = 1
+                                        )
+                                    }
+                                    else -> {
+                                        Text(stringResource(R.string.mcp_connect), maxLines = 1)
+                                    }
                                 }
                             }
                         }
@@ -387,6 +405,14 @@ fun McpBridgeControlScreen(
                             checked = bridgeState.config.allowBackgroundBridge,
                             onCheckedChange = onSetAllowBackground,
                             tag = "mcp_toggle_background"
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        McpToggleRow(
+                            title = "Auto-wake Server on Launch",
+                            subtitle = "Pings /health when you open Pip Pip to wake sleeping Render free-tier servers, then connects automatically.",
+                            checked = bridgeState.config.autoWakeOnLaunch,
+                            onCheckedChange = onSetAutoWakeOnLaunch,
+                            tag = "mcp_toggle_auto_wake"
                         )
                     }
                 }

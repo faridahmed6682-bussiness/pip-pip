@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
 """
-Pip Pip Android <-> FastMCP Bridge Starter Server.
+Pip Pip Android <-> FastMCP Bridge Server (Render single-port & VPS dual-port ready).
 
-Connects your Pip Pip Android browser (via wss:// + Authorization: Bearer token)
-to Muse or any MCP client (via FastMCP Streamable HTTP, SSE, or stdio).
+Single-port mode (default on Render when PORT is set, or SINGLE_PORT=true):
+  GET  /health   Public lightweight liveness endpoint (used by Render & app auto-wake).
+  GET  /         Public minimal status JSON.
+  WS   /ws       Android WebSocket bridge (requires Authorization: Bearer $PIP_PIP_BRIDGE_TOKEN).
+  HTTP /mcp      FastMCP Streamable HTTP endpoint for Muse (optional $MCP_AUTH_TOKEN).
+
+Dual-port mode (when SINGLE_PORT=false and PORT is unset):
+  WebSocket listener on BRIDGE_HOST:BRIDGE_WS_PORT (path BRIDGE_WS_PATH, default /mcp)
+  FastMCP listener on MCP_HOST:MCP_PORT.
 
 Environment variables (NEVER hardcode secrets):
-  PIP_PIP_BRIDGE_TOKEN   Required. Pairing token copied from Pip Pip -> Settings -> MCP Bridge.
-  BRIDGE_HOST            Optional. Bind host for Android WebSocket (default: 127.0.0.1).
-  BRIDGE_WS_PORT         Optional. Bind port for Android WebSocket (default: 8765).
-  BRIDGE_WS_PATH         Optional. Allowed WebSocket path (default: /mcp).
+  PIP_PIP_BRIDGE_TOKEN   Required. Pairing token copied from Pip Pip -> chrome://mcp-bridge.
+  MCP_AUTH_TOKEN         Optional (strongly recommended on Render). Bearer token for Muse /mcp.
+  PORT                   Provided automatically by Render / Railway / Fly.io.
+  SINGLE_PORT            Optional. Auto-enabled when PORT is set; override with true/false.
+  BRIDGE_WS_PATH         Optional. WebSocket path (default: /ws in single-port, /mcp in dual-port).
   MCP_TRANSPORT          Optional. streamable-http | sse | stdio (default: streamable-http).
-  MCP_HOST               Optional. Bind host for FastMCP HTTP/SSE (default: 127.0.0.1).
-  MCP_PORT               Optional. Bind port for FastMCP HTTP/SSE (default: 8000).
-  MCP_AUTH_TOKEN         Optional. If set, requires Authorization: Bearer <token> on HTTP/SSE.
   TOOL_TIMEOUT_SECONDS   Optional. Per-tool RPC timeout (default: 95, allows user approval prompt).
 """
 
@@ -21,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import hmac
 import json
 import logging
@@ -31,10 +37,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP, Image
-import websockets
-from websockets.asyncio.server import ServerConnection, serve
-from websockets.datastructures import Headers
-from websockets.http11 import Request, Response
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -52,17 +54,16 @@ def _require_env_token() -> str:
     if len(token) < 16:
         logger.error(
             "PIP_PIP_BRIDGE_TOKEN is missing or too short. "
-            "Copy your pairing token from Pip Pip (chrome://mcp-bridge) and export it first."
+            "Copy your pairing token from Pip Pip (chrome://mcp-bridge) and set it as an environment variable."
         )
         sys.exit(2)
     return token
 
 
-def _extract_bearer(headers: Headers) -> str:
-    auth = headers.get("Authorization", "")
-    if not auth.lower().startswith("bearer "):
+def _extract_bearer_value(raw_header: str) -> str:
+    if not raw_header.lower().startswith("bearer "):
         return ""
-    return auth[7:].strip()
+    return raw_header[7:].strip()
 
 
 def _is_valid_http_url(raw_url: str) -> bool:
@@ -73,6 +74,53 @@ def _is_valid_http_url(raw_url: str) -> bool:
     return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
 
 
+def _is_single_port_mode() -> bool:
+    raw = os.getenv("SINGLE_PORT", "").strip().lower()
+    if raw in {"1", "true", "yes"}:
+        return True
+    if raw in {"0", "false", "no"}:
+        return False
+    return bool(os.getenv("PORT", "").strip())
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        logger.warning("Invalid integer for %s=%r; using default %d", name, raw, default)
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        return val if val > 0 else default
+    except ValueError:
+        logger.warning("Invalid float for %s=%r; using default %.1f", name, raw, default)
+        return default
+
+
+class _AsyncSendAdapter:
+    """Thin uniform sender interface over both websockets ServerConnection and ASGI WebSocket."""
+
+    def __init__(self, send_text_fn: Any, close_fn: Any, label: str = "android") -> None:
+        self._send_text_fn = send_text_fn
+        self._close_fn = close_fn
+        self.label = label
+
+    async def send(self, text: str) -> None:
+        await self._send_text_fn(text)
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        await self._close_fn(code, reason)
+
+
 @dataclass
 class AndroidBridgeHub:
     """Tracks the paired Pip Pip Android WebSocket session and correlates JSON-RPC 2.0 calls."""
@@ -80,7 +128,7 @@ class AndroidBridgeHub:
     expected_token: str
     expected_path: str
     timeout_seconds: float = 95.0
-    _conn: ServerConnection | None = None
+    _conn: _AsyncSendAdapter | None = None
     _next_id: int = 1
     _pending: dict[int, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -90,46 +138,47 @@ class AndroidBridgeHub:
     def is_connected(self) -> bool:
         return self._conn is not None
 
-    def process_request(self, connection: ServerConnection, request: Request) -> Response | None:
-        # Strict path check so stray HTTP probes fail fast.
+    def is_authorized(self, auth_header: str) -> bool:
+        presented = _extract_bearer_value(auth_header)
+        return bool(presented) and hmac.compare_digest(presented, self.expected_token)
+
+    def process_request(self, connection: Any, request: Any) -> Any:
+        from websockets.datastructures import Headers
+        from websockets.http11 import Response
+
         parsed_path = urllib.parse.urlsplit(request.path).path or "/"
         if parsed_path != self.expected_path:
             return Response(404, "Not Found", Headers(), b"Not Found\n")
 
-        # Constant-time Bearer token check; token is never logged or accepted via query string.
-        presented = _extract_bearer(request.headers)
-        if not presented or not hmac.compare_digest(presented, self.expected_token):
+        auth_header = request.headers.get("Authorization", "")
+        if not self.is_authorized(auth_header):
             logger.warning("Rejected unauthorized WebSocket upgrade attempt on %s", parsed_path)
             return Response(401, "Unauthorized", Headers(), b"Unauthorized\n")
 
         return None
 
-    async def handle_connection(self, conn: ServerConnection) -> None:
+    async def register_connection(self, adapter: _AsyncSendAdapter) -> None:
         async with self._lock:
             old_conn = self._conn
-            self._conn = conn
-        if old_conn is not None and old_conn is not conn:
+            self._conn = adapter
+        if old_conn is not None and old_conn is not adapter:
             logger.info("Replacing previous Pip Pip Android connection")
-            await old_conn.close(code=1000, reason="Replaced by new paired connection")
+            try:
+                await old_conn.close(1000, "Replaced by new paired connection")
+            except Exception:
+                pass
+        logger.info("Pip Pip Android connected (%s)", adapter.label)
 
-        logger.info("Pip Pip Android connected from %s", conn.remote_address)
-        try:
-            async for raw in conn:
-                if not isinstance(raw, str):
-                    continue
-                if len(raw.encode("utf-8")) > MAX_PAYLOAD_BYTES:
-                    logger.warning("Dropping oversized frame from Android client")
-                    continue
-                await self._handle_message(raw)
-        except websockets.ConnectionClosed as exc:
-            logger.info("Pip Pip Android disconnected (code=%s)", exc.code)
-        finally:
-            async with self._lock:
-                if self._conn is conn:
-                    self._conn = None
-                    self._fail_all_pending("Pip Pip Android disconnected.")
+    async def unregister_connection(self, adapter: _AsyncSendAdapter) -> None:
+        async with self._lock:
+            if self._conn is adapter:
+                self._conn = None
+                self._fail_all_pending("Pip Pip Android disconnected.")
 
-    async def _handle_message(self, raw: str) -> None:
+    async def handle_text_message(self, raw: str) -> None:
+        if len(raw.encode("utf-8")) > MAX_PAYLOAD_BYTES:
+            logger.warning("Dropping oversized frame from Android client")
+            return
         try:
             msg = json.loads(raw)
         except json.JSONDecodeError:
@@ -139,7 +188,6 @@ class AndroidBridgeHub:
         if not isinstance(msg, dict):
             return
 
-        # Handle bridge/hello notification sent by McpWebSocketTransport.onOpen()
         if msg.get("method") == "bridge/hello":
             params = msg.get("params") or {}
             if isinstance(params, dict):
@@ -167,6 +215,65 @@ class AndroidBridgeHub:
         fut = self._pending.pop(key, None)
         if fut is not None and not fut.done():
             fut.set_result(msg)
+
+    async def handle_websockets_conn(self, conn: Any) -> None:
+        import websockets
+
+        adapter = _AsyncSendAdapter(
+            send_text_fn=conn.send,
+            close_fn=lambda code, reason: conn.close(code=code, reason=reason),
+            label=str(getattr(conn, "remote_address", "android")),
+        )
+        await self.register_connection(adapter)
+        try:
+            async for raw in conn:
+                if isinstance(raw, str):
+                    await self.handle_text_message(raw)
+        except websockets.ConnectionClosed as exc:
+            logger.info("Pip Pip Android disconnected (code=%s)", exc.code)
+        finally:
+            await self.unregister_connection(adapter)
+
+    async def handle_asgi_websocket(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        headers = {k.decode("latin1").lower(): v.decode("latin1") for k, v in scope.get("headers", [])}
+        if not self.is_authorized(headers.get("authorization", "")):
+            logger.warning("Rejected unauthorized ASGI WebSocket upgrade on %s", scope.get("path", "/ws"))
+            await send({"type": "websocket.close", "code": 4401})
+            return
+
+        await send({"type": "websocket.accept"})
+        send_lock = asyncio.Lock()
+
+        async def _send_text(text: str) -> None:
+            async with send_lock:
+                await send({"type": "websocket.send", "text": text})
+
+        async def _close(code: int = 1000, reason: str = "") -> None:
+            async with send_lock:
+                try:
+                    await send({"type": "websocket.close", "code": code, "reason": reason[:120]})
+                except Exception:
+                    pass
+
+        client = scope.get("client")
+        label = f"{client[0]}:{client[1]}" if isinstance(client, (list, tuple)) and len(client) >= 2 else "android"
+        adapter = _AsyncSendAdapter(send_text_fn=_send_text, close_fn=_close, label=label)
+        await self.register_connection(adapter)
+        try:
+            while True:
+                event = await receive()
+                etype = event.get("type")
+                if etype == "websocket.disconnect":
+                    logger.info("Pip Pip Android disconnected (%s)", label)
+                    break
+                if etype == "websocket.receive":
+                    text = event.get("text")
+                    if isinstance(text, str):
+                        await self.handle_text_message(text)
+        except Exception as exc:
+            logger.info("Android WebSocket closed: %s", exc)
+        finally:
+            await self.unregister_connection(adapter)
 
     def _fail_all_pending(self, reason: str) -> None:
         for _, fut in list(self._pending.items()):
@@ -218,10 +325,8 @@ class AndroidBridgeHub:
         return {"value": result}
 
 
-def build_mcp_server(hub: AndroidBridgeHub) -> FastMCP:
-    mcp_host = os.getenv("MCP_HOST", "127.0.0.1")
-    mcp_port = int(os.getenv("MCP_PORT", "8000"))
-    mcp = FastMCP("pip-pip-browser-bridge", host=mcp_host, port=mcp_port)
+def build_mcp_server(hub: AndroidBridgeHub, host: str, port: int) -> FastMCP:
+    mcp = FastMCP("pip-pip-browser-bridge", host=host, port=port)
 
     @mcp.tool()
     async def ping() -> dict[str, Any]:
@@ -258,10 +363,16 @@ def build_mcp_server(hub: AndroidBridgeHub) -> FastMCP:
         """Capture a scaled JPEG screenshot of the active tab (approval-gated on device)."""
         safe_scale = max(0.25, min(0.85, float(scale)))
         result = await hub.call_tool("capture_screenshot", {"scale": safe_scale})
-        data_b64 = str(result.get("dataBase64", ""))
+        data_b64 = str(result.get("dataBase64", "")).strip()
+        if data_b64.startswith("data:") and "," in data_b64:
+            data_b64 = data_b64.split(",", 1)[1].strip()
         if not data_b64:
             raise RuntimeError("Pip Pip returned an empty screenshot payload.")
-        return Image(data=base64.b64decode(data_b64), format="jpeg")
+        try:
+            image_bytes = base64.b64decode(data_b64, validate=False)
+        except (binascii.Error, ValueError) as exc:
+            raise RuntimeError("Pip Pip returned an invalid screenshot encoding.") from exc
+        return Image(data=image_bytes, format="jpeg")
 
     @mcp.tool()
     async def open_url(url: str) -> dict[str, Any]:
@@ -328,14 +439,90 @@ def build_mcp_server(hub: AndroidBridgeHub) -> FastMCP:
     return mcp
 
 
-def _wrap_with_bearer_auth(asgi_app: Any, expected_token: str) -> Any:
-    """Optional Bearer auth middleware for HTTP/SSE MCP endpoint when exposed beyond localhost."""
+def _build_single_port_asgi_app(
+    hub: AndroidBridgeHub,
+    mcp_app: Any,
+    ws_path: str,
+    mcp_auth_token: str,
+) -> Any:
+    """
+    Pure ASGI router exposing /health, /ws (Android), and FastMCP (/mcp or /sse) on a single port.
+    Forwards ASGI lifespan straight to mcp_app so FastMCP's session manager initializes cleanly.
+    """
 
+    normalized_ws_path = ws_path.rstrip("/") or "/"
+
+    async def _send_json(send: Any, status: int, body: dict[str, Any], head_only: bool = False) -> None:
+        raw = json.dumps(body, separators=(",", ":")).encode("utf-8")
+        await send(
+            {
+                "type": "http.response.start",
+                "status": status,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"cache-control", b"no-store"),
+                    (b"content-length", str(len(raw)).encode("ascii")),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": b"" if head_only else raw})
+
+    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        stype = scope.get("type")
+        if stype == "lifespan":
+            await mcp_app(scope, receive, send)
+            return
+
+        path = (scope.get("path") or "/").rstrip("/") or "/"
+        if stype == "websocket":
+            if path == normalized_ws_path:
+                await hub.handle_asgi_websocket(scope, receive, send)
+                return
+            await send({"type": "websocket.close", "code": 4404})
+            return
+
+        if stype == "http":
+            head_only = str(scope.get("method", "GET")).upper() == "HEAD"
+            if path in {"/health", "/healthz", "/"}:
+                await _send_json(
+                    send,
+                    200,
+                    {
+                        "service": "pip-pip-mcp-bridge",
+                        "ok": True,
+                        "androidConnected": hub.is_connected,
+                    },
+                    head_only=head_only,
+                )
+                return
+
+            if path == normalized_ws_path:
+                await _send_json(
+                    send,
+                    426,
+                    {"error": "WebSocket upgrade required on this path."},
+                    head_only=head_only,
+                )
+                return
+
+            if mcp_auth_token:
+                headers = {k.decode("latin1").lower(): v.decode("latin1") for k, v in scope.get("headers", [])}
+                presented = _extract_bearer_value(headers.get("authorization", ""))
+                if not presented or not hmac.compare_digest(presented, mcp_auth_token):
+                    await _send_json(send, 401, {"error": "Unauthorized"}, head_only=head_only)
+                    return
+
+            await mcp_app(scope, receive, send)
+            return
+
+    return app
+
+
+def _wrap_with_bearer_auth(asgi_app: Any, expected_token: str) -> Any:
     async def middleware(scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope.get("type") == "http":
             headers = {k.decode("latin1").lower(): v.decode("latin1") for k, v in scope.get("headers", [])}
-            auth = headers.get("authorization", "")
-            presented = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+            presented = _extract_bearer_value(headers.get("authorization", ""))
             if not presented or not hmac.compare_digest(presented, expected_token):
                 await send(
                     {
@@ -353,23 +540,74 @@ def _wrap_with_bearer_auth(asgi_app: Any, expected_token: str) -> Any:
 
 async def run_all() -> None:
     token = _require_env_token()
+    timeout_s = _env_float("TOOL_TIMEOUT_SECONDS", 95.0)
+    transport = os.getenv("MCP_TRANSPORT", "streamable-http").strip().lower()
+    mcp_auth = os.getenv("MCP_AUTH_TOKEN", "").strip()
+    single_port = _is_single_port_mode()
+
+    if single_port and transport != "stdio":
+        import uvicorn
+
+        port = _env_int("PORT", _env_int("MCP_PORT", 10000))
+        host = os.getenv("BRIDGE_HOST", "0.0.0.0")
+        ws_path = (os.getenv("BRIDGE_WS_PATH", "/ws").strip() or "/ws").rstrip("/") or "/ws"
+        if not ws_path.startswith("/"):
+            ws_path = "/" + ws_path
+        reserved_mcp_paths = {"/mcp", "/sse", "/messages", "/health", "/healthz", "/"}
+        if ws_path in reserved_mcp_paths:
+            logger.warning("Single-port mode detected; moving Android WebSocket from %s to /ws to avoid conflict.", ws_path)
+            ws_path = "/ws"
+
+        hub = AndroidBridgeHub(expected_token=token, expected_path=ws_path, timeout_seconds=timeout_s)
+        mcp = build_mcp_server(hub, host=host, port=port)
+        if transport == "streamable-http":
+            mcp_app = mcp.streamable_http_app()
+        elif transport == "sse":
+            mcp_app = mcp.sse_app()
+        else:
+            raise ValueError(f"Unsupported MCP_TRANSPORT: {transport}")
+        combined_app = _build_single_port_asgi_app(
+            hub=hub,
+            mcp_app=mcp_app,
+            ws_path=ws_path,
+            mcp_auth_token=mcp_auth,
+        )
+        logger.info("Starting single-port Pip Pip MCP bridge on %s:%d", host, port)
+        logger.info("  Health (wake-up): GET  /health")
+        logger.info("  Android bridge:   WS   %s (Bearer PIP_PIP_BRIDGE_TOKEN)", ws_path)
+        logger.info(
+            "  FastMCP (Muse):   HTTP %s (%s)",
+            "/mcp" if transport == "streamable-http" else "/sse",
+            "Bearer MCP_AUTH_TOKEN enabled" if mcp_auth else "MCP_AUTH_TOKEN not set",
+        )
+        config = uvicorn.Config(
+            combined_app,
+            host=host,
+            port=port,
+            ws_max_size=MAX_PAYLOAD_BYTES,
+            ws_ping_interval=25.0,
+            ws_ping_timeout=25.0,
+            log_level=os.getenv("LOG_LEVEL", "info").lower(),
+        )
+        await uvicorn.Server(config).serve()
+        return
+
+    # Dual-port mode (local dev / VPS behind Caddy or Nginx)
+    from websockets.asyncio.server import serve
+
     ws_host = os.getenv("BRIDGE_HOST", "127.0.0.1")
-    ws_port = int(os.getenv("BRIDGE_WS_PORT", "8765"))
-    ws_path = os.getenv("BRIDGE_WS_PATH", "/mcp").strip() or "/mcp"
+    ws_port = _env_int("BRIDGE_WS_PORT", 8765)
+    ws_path = (os.getenv("BRIDGE_WS_PATH", "/mcp").strip() or "/mcp").rstrip("/") or "/mcp"
     if not ws_path.startswith("/"):
         ws_path = "/" + ws_path
-    timeout_s = float(os.getenv("TOOL_TIMEOUT_SECONDS", "95"))
-    transport = os.getenv("MCP_TRANSPORT", "streamable-http").strip().lower()
+    mcp_host = os.getenv("MCP_HOST", "127.0.0.1")
+    mcp_port = _env_int("MCP_PORT", 8000)
 
-    hub = AndroidBridgeHub(
-        expected_token=token,
-        expected_path=ws_path,
-        timeout_seconds=timeout_s,
-    )
-    mcp = build_mcp_server(hub)
+    hub = AndroidBridgeHub(expected_token=token, expected_path=ws_path, timeout_seconds=timeout_s)
+    mcp = build_mcp_server(hub, host=mcp_host, port=mcp_port)
 
     async with serve(
-        hub.handle_connection,
+        hub.handle_websockets_conn,
         ws_host,
         ws_port,
         process_request=hub.process_request,
@@ -378,12 +616,9 @@ async def run_all() -> None:
         ping_timeout=25,
     ):
         logger.info("Android WebSocket bridge listening on ws://%s:%d%s", ws_host, ws_port, ws_path)
-        logger.info("Put your reverse proxy (Caddy/Nginx/Cloudflare Tunnel) in front for wss://")
-
         if transport == "stdio":
             await mcp.run_stdio_async()
         elif transport in {"streamable-http", "sse"}:
-            mcp_auth = os.getenv("MCP_AUTH_TOKEN", "").strip()
             if mcp_auth:
                 import uvicorn
 
@@ -391,18 +626,16 @@ async def run_all() -> None:
                 wrapped = _wrap_with_bearer_auth(app, mcp_auth)
                 config = uvicorn.Config(
                     wrapped,
-                    host=os.getenv("MCP_HOST", "127.0.0.1"),
-                    port=int(os.getenv("MCP_PORT", "8000")),
+                    host=mcp_host,
+                    port=mcp_port,
                     log_level=os.getenv("LOG_LEVEL", "info").lower(),
                 )
-                server = uvicorn.Server(config)
                 logger.info("FastMCP (%s) protected with MCP_AUTH_TOKEN", transport)
-                await server.serve()
+                await uvicorn.Server(config).serve()
+            elif transport == "streamable-http":
+                await mcp.run_streamable_http_async()
             else:
-                if transport == "streamable-http":
-                    await mcp.run_streamable_http_async()
-                else:
-                    await mcp.run_sse_async()
+                await mcp.run_sse_async()
         else:
             raise ValueError(f"Unsupported MCP_TRANSPORT: {transport}")
 

@@ -38,7 +38,8 @@ data class McpBridgeConfig(
     val autoAllowReadTools: Boolean = true,
     val alwaysAskWriteActions: Boolean = true,
     val vaultMaskingEnabled: Boolean = true,
-    val allowBackgroundBridge: Boolean = false
+    val allowBackgroundBridge: Boolean = false,
+    val autoWakeOnLaunch: Boolean = true
 )
 
 data class McpActivityEntry(
@@ -166,6 +167,24 @@ object McpBridgeLogic {
                 pathWithQuery = pathWithQuery
             )
         )
+    }
+
+    /**
+     * Converts a normalized MCP bridge WebSocket endpoint (e.g. `wss://app.onrender.com/ws`)
+     * into its public HTTPS `/health` liveness URL so Render free-tier servers wake up on app launch.
+     * Never appends query parameters or credentials.
+     */
+    fun buildHealthCheckUrl(rawEndpoint: String): String? {
+        val parsed = normalizeAndValidateEndpoint(rawEndpoint).getOrNull() ?: return null
+        val scheme = if (parsed.isTls) "https" else "http"
+        val defaultPort = if (parsed.isTls) 443 else 80
+        val portSuffix = if (parsed.port == defaultPort) "" else ":${parsed.port}"
+        val formattedHost = if (parsed.host.contains(':') && !parsed.host.startsWith('[')) {
+            "[${parsed.host}]"
+        } else {
+            parsed.host
+        }
+        return "$scheme://$formattedHost$portSuffix/health"
     }
 
     fun isLocalDevHost(host: String): Boolean {
